@@ -1,0 +1,126 @@
+package com.dbf.jdbc.dml;
+
+import java.io.IOException;
+import java.io.StringReader;
+import java.sql.SQLException;
+import java.sql.SQLWarning;
+import java.util.ArrayList;
+import java.util.List;
+
+import com.dbf.jdbc.DBFConnection;
+import com.dbf.jdbc.StatementComponent;
+import com.dbf.jdbc.StatementContext;
+import com.dbf.jdbc.index.ntx.NtxMaintainer;
+import com.dbf.jdbc.lock.RegionLock;
+import com.dbf.jdbc.sql.ast.ExpressionNode;
+import com.dbf.jdbc.sql.parser.Parser;
+import com.dbf.jdbc.storage.DbfField;
+
+import static com.dbf.jdbc.engine.QueryAnalysis.*;
+import static com.dbf.jdbc.sql.SqlLiterals.*;
+import static com.dbf.jdbc.sql.SqlText.*;
+
+/**
+ * Common ground of the INSERT, UPDATE, UPDATE ... JOIN and DELETE executors: WHERE parsing,
+ * column pruning for DML scans and Clipper .NTX index upkeep after a write.
+ */
+public abstract class DmlSupport extends StatementComponent {
+
+    public DmlSupport(StatementContext context) {
+        super(context);
+    }
+
+    /**
+     * Index upkeep after INSERT (indexWrite=on): adds just the new records'
+     * keys, in place under each index's exclusive lock -- the same protocol a
+     * Clipper/Harbour program uses, so it is safe while METRO has the indexes
+     * open. Called while the new records are still locked. Never throws; an
+     * index that could not be updated is reported as a statement warning.
+     * (No-op inside a transaction: keys are added at commit.)
+     */
+    protected void maintainIndexesAfterInsert(String tableName, int[] newRecnos) {
+        if (!connection.isIndexWriteEnabled() || connection.inTransaction()
+                || newRecnos.length == 0) {
+            return;
+        }
+        long[] recnos = new long[newRecnos.length];
+        for (int i = 0; i < recnos.length; i++) {
+            recnos[i] = newRecnos[i];
+        }
+        try (RegionLock.RecordProbe probe = recordProbe(tableName)) {
+            reportIndexMaintenance(NtxMaintainer.insertKeys(connection.getPath(),
+                tableName, getCharset(), recnos, connection.getLockTimeout(), probe));
+        }
+    }
+
+    /** Probe for records another program holds locked (null for the sidecar scheme). */
+    protected RegionLock.RecordProbe recordProbe(String tableName) {
+        return connection.getLockScheme().recordProbe(
+            connection.getPath() + "/" + DBFConnection.normalizeTableName(tableName) + ".dbf");
+    }
+
+    /** Turns index maintenance failures into SQLWarnings on this statement. */
+    protected void reportIndexMaintenance(NtxMaintainer.Report report) {
+        for (String failure : report.failed) {
+            addWarning(new SQLWarning("Index not updated: " + failure, "01000"));
+        }
+    }
+
+    /**
+     * Index upkeep after UPDATE (indexWrite=on): re-keys just the changed
+     * records (delete old key, insert new) in place under each index's
+     * exclusive lock, while the records are still locked. Never throws; an index
+     * that could not be updated is reported as a statement warning.
+     */
+    protected void maintainIndexesAfterUpdate(String tableName, List<Long> changedRecnos) {
+        if (!connection.isIndexWriteEnabled() || connection.inTransaction()
+                || changedRecnos.isEmpty()) {
+            return;
+        }
+        long[] recnos = new long[changedRecnos.size()];
+        for (int i = 0; i < recnos.length; i++) {
+            recnos[i] = changedRecnos.get(i);
+        }
+        try (RegionLock.RecordProbe probe = recordProbe(tableName)) {
+            reportIndexMaintenance(NtxMaintainer.updateKeys(connection.getPath(),
+                tableName, getCharset(), recnos, connection.getLockTimeout(), probe));
+        }
+    }
+
+    /** Parses a DML WHERE clause into an expression, or null when there is none. */
+    protected static ExpressionNode parseDmlWhere(String whereClause)
+            throws SQLException {
+        if (whereClause == null || whereClause.trim().isEmpty()) {
+            return null;
+        }
+        try {
+            return new Parser(new StringReader(whereClause)).parseExpression();
+        } catch (IOException | Parser.ParseException e) {
+            throw new SQLException("Invalid WHERE clause: " + e.getMessage(), "42000", e);
+        }
+    }
+
+    /**
+     * Decode mask for a DML scan: only the fields the given expressions
+     * reference (by name, qualifier ignored), so e.g. an UPDATE of SALES does
+     * not decode 100 columns -- or resolve every row's memo -- just to test
+     * {@code V_NO=1129}. Returns null (decode everything) if any reference does
+     * not resolve to a field, leaving error reporting to the evaluator.
+     */
+    protected static boolean[] dmlDecodeMask(List<DbfField> fields,
+            ExpressionNode... exprs) {
+        boolean[] needed = new boolean[fields.size()];
+        List<ExpressionNode> refs = new ArrayList<>();
+        for (ExpressionNode e : exprs) {
+            collectColumns(e, refs);
+        }
+        for (ExpressionNode ref : refs) {
+            int idx = findFieldIndex(fields, ref.getColumnName());
+            if (idx < 0) {
+                return null;
+            }
+            needed[idx] = true;
+        }
+        return needed;
+    }
+}

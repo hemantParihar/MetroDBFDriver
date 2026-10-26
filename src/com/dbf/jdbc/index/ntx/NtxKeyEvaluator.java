@@ -1,13 +1,13 @@
 package com.dbf.jdbc.index.ntx;
 
-import com.dbf.jdbc.dbf.DBFField;
-
 import java.nio.charset.StandardCharsets;
 import java.sql.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
+
+import com.dbf.jdbc.storage.DbfField;
 
 /**
  * Reproduces the exact key bytes Clipper writes for an index key expression,
@@ -27,12 +27,12 @@ import java.util.function.Function;
  */
 public final class NtxKeyEvaluator {
 
-    private final Map<String, DBFField> fieldsByName = new HashMap<>();
-    private final List<DBFField> fields;
+    private final Map<String, DbfField> fieldsByName = new HashMap<>();
+    private final List<DbfField> fields;
 
-    public NtxKeyEvaluator(List<DBFField> fields) {
+    public NtxKeyEvaluator(List<DbfField> fields) {
         this.fields = fields;
-        for (DBFField f : fields) {
+        for (DbfField f : fields) {
             fieldsByName.put(f.getName().toUpperCase(), f);
         }
     }
@@ -65,7 +65,7 @@ public final class NtxKeyEvaluator {
     }
 
     private Object sampleValue(String name) {
-        DBFField f = fieldsByName.get(name.toUpperCase());
+        DbfField f = fieldsByName.get(name.toUpperCase());
         if (f == null) {
             return null;
         }
@@ -96,7 +96,7 @@ public final class NtxKeyEvaluator {
 
         // Bare identifier -> a field; char fields contribute their fixed-width
         // value (padded with spaces, matching how DBF stores them).
-        DBFField f = fieldsByName.get(term.toUpperCase());
+        DbfField f = fieldsByName.get(term.toUpperCase());
         if (f != null) {
             char type = Character.toUpperCase(f.getType());
             if (type == 'C') {
@@ -193,7 +193,7 @@ public final class NtxKeyEvaluator {
             }
             return 0;
         }
-        DBFField f = fieldsByName.get(term.toUpperCase());
+        DbfField f = fieldsByName.get(term.toUpperCase());
         if (f != null) {
             Object v = values.apply(f.getName());
             if (v instanceof Number) {
@@ -218,7 +218,7 @@ public final class NtxKeyEvaluator {
     }
 
     private Object fieldValue(String name, Function<String, Object> values) {
-        DBFField f = fieldsByName.get(name.trim().toUpperCase());
+        DbfField f = fieldsByName.get(name.trim().toUpperCase());
         return f == null ? null : values.apply(f.getName());
     }
 

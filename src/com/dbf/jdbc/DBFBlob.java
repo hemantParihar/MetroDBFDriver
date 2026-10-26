@@ -8,6 +8,9 @@ import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.util.Arrays;
 
+/**
+ * In-memory {@link java.sql.Blob} used for binary values handed to and returned by the driver.
+ */
 public class DBFBlob implements Blob {
     private byte[] data;
     private boolean closed = false;

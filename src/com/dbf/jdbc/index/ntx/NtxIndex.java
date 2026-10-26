@@ -6,7 +6,6 @@ import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.function.Predicate;
 
 /**
  * Read-only reader for a Clipper {@code .NTX} index file.
@@ -35,10 +34,15 @@ public final class NtxIndex implements Closeable {
     private final int maxItems;
     private final int halfPage;
     private final String keyExpression;
+    // NTXHEADER: unique @278, descend @280, for_expr @282 (Harbour hbrddntx.h)
+    private final boolean unique;
+    private final boolean descending;
+    private final String forExpression;
 
     private NtxIndex(RandomAccessFile file, int signature, long rootPage,
             int keyEntrySize, int keyLength, int keyDecimals, int maxItems,
-            int halfPage, String keyExpression) {
+            int halfPage, String keyExpression, boolean unique, boolean descending,
+            String forExpression) {
         this.file = file;
         this.signature = signature;
         this.rootPage = rootPage;
@@ -48,6 +52,9 @@ public final class NtxIndex implements Closeable {
         this.maxItems = maxItems;
         this.halfPage = halfPage;
         this.keyExpression = keyExpression;
+        this.unique = unique;
+        this.descending = descending;
+        this.forExpression = forExpression;
     }
 
     /** Opens an NTX file and parses its header. Caller must {@link #close()}. */
@@ -65,7 +72,8 @@ public final class NtxIndex implements Closeable {
             int halfPage = u16(header, 20);
             String keyExpr = cString(header, 22, 256);
             return new NtxIndex(raf, signature, rootPage, keyEntrySize, keyLength,
-                keyDecimals, maxItems, halfPage, keyExpr);
+                keyDecimals, maxItems, halfPage, keyExpr,
+                header[278] != 0, header[280] != 0, cString(header, 282, 256));
         } catch (IOException e) {
             raf.close();
             throw e;
@@ -74,6 +82,20 @@ public final class NtxIndex implements Closeable {
 
     public String keyExpression() {
         return keyExpression;
+    }
+
+    /** INDEX ... FOR condition (empty when the index covers every record). */
+    public String forExpression() {
+        return forExpression;
+    }
+
+    /**
+     * True for a plain index (ascending, not UNIQUE, no FOR condition) -- the
+     * only kind this driver seeks or maintains. Seeking a UNIQUE or FOR index
+     * would miss records; maintaining one needs semantics we don't reproduce.
+     */
+    public boolean isPlain() {
+        return !unique && !descending && forExpression.isEmpty();
     }
 
     public int keyLength() {
@@ -107,11 +129,6 @@ public final class NtxIndex implements Closeable {
     /** Raw bytes of the page at the given file offset (for inspection/writing). */
     public byte[] rawPage(long offset) throws IOException {
         return readPage(offset);
-    }
-
-    /** Number of used keys on the page at {@code offset}. */
-    public int pageCount(long offset) throws IOException {
-        return u16(readPage(offset), 0);
     }
 
     /** One (key, recordNumber) pair from the index, in collation order. */
@@ -259,14 +276,4 @@ public final class NtxIndex implements Closeable {
         return new String(b, off, end - off, StandardCharsets.ISO_8859_1).trim();
     }
 
-    // Suppress unused-field warnings while these are reserved for the writer/planner.
-    @SuppressWarnings("unused")
-    private int reserved() {
-        return keyEntrySize + keyDecimals + maxItems + halfPage;
-    }
-
-    @SuppressWarnings("unused")
-    private static boolean unusedPredicateHook(Predicate<byte[]> p, byte[] k) {
-        return p.test(k);
-    }
 }

@@ -1,17 +1,20 @@
 package com.dbf.jdbc.tx;
 
-import com.dbf.jdbc.index.ntx.NtxMaintainer;
-
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.charset.Charset;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
+import com.dbf.jdbc.index.ntx.NtxMaintainer;
+import com.dbf.jdbc.lock.LockScheme;
+import com.dbf.jdbc.lock.RegionLock;
+import com.dbf.jdbc.lock.WriteLock;
+
 /**
  * A manual transaction (used when {@code autoCommit} is off): records enough to
  * undo every change so {@link #rollback()} can restore the prior state, and
- * holds an exclusive {@link TableLock} on each touched table for isolation.
+ * holds an exclusive table lock ({@link LockScheme}) on each touched table.
  *
  * <p>Undo strategy (no whole-file copy): at the first write to a table we note
  * its original record count; for every record an UPDATE/DELETE overwrites we
@@ -30,18 +33,21 @@ public final class Transaction {
     private final Charset charset;
     private final boolean maintainIndexes;
     private final LockScheme lockScheme;
+    private final long lockTimeoutMs;
     private final Map<String, TableTxn> tables = new LinkedHashMap<>();
 
     public Transaction(String folder, Charset charset, boolean maintainIndexes, LockScheme lockScheme) {
+        this(folder, charset, maintainIndexes, lockScheme, -1);
+    }
+
+    /** @param lockTimeoutMs max wait for each table lock (negative = forever) */
+    public Transaction(String folder, Charset charset, boolean maintainIndexes,
+            LockScheme lockScheme, long lockTimeoutMs) {
         this.folder = folder;
         this.charset = charset;
         this.maintainIndexes = maintainIndexes;
         this.lockScheme = lockScheme;
-    }
-
-    /** Whether this transaction has already locked/baselined the given table. */
-    public boolean hasTable(String tableName) {
-        return tables.containsKey(tableName.toUpperCase());
+        this.lockTimeoutMs = lockTimeoutMs;
     }
 
     /**
@@ -54,7 +60,7 @@ public final class Transaction {
             return;
         }
         String path = folder + "/" + tableName + ".dbf";
-        WriteLock lock = lockScheme.acquire(path);
+        WriteLock lock = lockScheme.lockTable(path, lockTimeoutMs);
         try {
             TableTxn t = new TableTxn(tableName, path, lock);
             t.readBaseline();
@@ -78,17 +84,45 @@ public final class Transaction {
         }
     }
 
-    /** Finalizes: rebuild touched indexes from committed data, then release locks. */
-    public void commit() {
+    /**
+     * Finalizes: brings the touched tables' indexes up to date (incrementally,
+     * under each index's lock -- keys for the rows this transaction appended and
+     * re-keyed rows it updated), then releases the table locks. Returns one
+     * message per index that could not be updated (empty when all is well).
+     */
+    public java.util.List<String> commit() {
+        java.util.List<String> problems = new java.util.ArrayList<>();
         try {
             if (maintainIndexes) {
                 for (TableTxn t : tables.values()) {
-                    NtxMaintainer.rebuildAll(folder, t.name, charset);
+                    try {
+                        long current;
+                        try (RandomAccessFile raf = new RandomAccessFile(t.path, "r")) {
+                            current = RegionLock.authoritativeRecordCount(raf);
+                        }
+                        long[] appended = new long[(int) Math.max(0, current - t.originalCount)];
+                        for (int i = 0; i < appended.length; i++) {
+                            appended[i] = t.originalCount + 1 + i;
+                        }
+                        long[] changed = new long[t.oldRecords.size()];
+                        int i = 0;
+                        for (Integer recno : t.oldRecords.keySet()) {
+                            changed[i++] = recno;
+                        }
+                        long timeout = lockTimeoutMs < 0 ? NtxMaintainer.DEFAULT_LOCK_TIMEOUT_MS : lockTimeoutMs;
+                        try (RegionLock.RecordProbe probe = lockScheme.recordProbe(t.path)) {
+                            problems.addAll(NtxMaintainer.insertKeys(folder, t.name, charset, appended, timeout, probe).failed);
+                            problems.addAll(NtxMaintainer.updateKeys(folder, t.name, charset, changed, timeout, probe).failed);
+                        }
+                    } catch (IOException | RuntimeException e) {
+                        problems.add(t.name + ": indexes not updated at commit (" + e.getMessage() + ")");
+                    }
                 }
             }
         } finally {
             releaseAll();
         }
+        return problems;
     }
 
     /** Undoes every change, then releases locks. */
@@ -135,9 +169,10 @@ public final class Transaction {
             try (RandomAccessFile raf = new RandomAccessFile(path, "r")) {
                 byte[] h = new byte[32];
                 raf.readFully(h);
-                this.originalCount = u32(h, 4);
                 this.headerSize = u16(h, 8);
                 this.recordSize = u16(h, 10);
+                // Same clamped count readers and appenders use (header vs. physical size).
+                this.originalCount = RegionLock.authoritativeRecordCount(raf);
             }
         }
 

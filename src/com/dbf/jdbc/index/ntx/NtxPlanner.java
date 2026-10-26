@@ -1,10 +1,5 @@
 package com.dbf.jdbc.index.ntx;
 
-import com.dbf.jdbc.dbf.DBFField;
-import com.dbf.jdbc.parser.TokenType;
-import com.dbf.jdbc.parser.ast.ExpressionNode;
-import com.dbf.jdbc.parser.ast.OrderByNode;
-
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -13,6 +8,11 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.regex.Pattern;
+
+import com.dbf.jdbc.sql.ast.ExpressionNode;
+import com.dbf.jdbc.sql.ast.OrderByNode;
+import com.dbf.jdbc.sql.parser.TokenType;
+import com.dbf.jdbc.storage.DbfField;
 
 /**
  * Decides whether a single-table WHERE clause can be answered by seeking a
@@ -72,11 +72,23 @@ public final class NtxPlanner {
      * </ul>
      *
      * @param orderBy the query ORDER BY (may be null); used to enable the fast path
-     * @param limit   TOP/LIMIT n (<=0 if none); enables the fast path
+     * @param limit   TOP/LIMIT n ({@code <= 0} if none); enables the fast path
      * @param maxHits selectivity cap for the non-ordered path ({@code <=0} = none)
      */
-    public static Match plan(String folder, String tableName, List<DBFField> fields,
+    public static Match plan(String folder, String tableName, List<DbfField> fields,
             ExpressionNode where, OrderByNode orderBy, int limit, int maxHits) {
+        return plan(folder, tableName, fields, where, orderBy, limit, maxHits, 10_000);
+    }
+
+    /**
+     * As {@link #plan(String, String, List, ExpressionNode, OrderByNode, int, int)};
+     * each seek holds the index's shared (read) lock, waiting at most
+     * {@code lockTimeoutMs} for a program that is updating it. An index that
+     * can't be locked in time is simply not used (the caller scans instead).
+     */
+    public static Match plan(String folder, String tableName, List<DbfField> fields,
+            ExpressionNode where, OrderByNode orderBy, int limit, int maxHits,
+            long lockTimeoutMs) {
         if (where == null) {
             return null;
         }
@@ -85,7 +97,13 @@ public final class NtxPlanner {
 
         Match best = null;
         for (File ntx : ntxFilesFor(folder, tableName, fields)) {
-            try (NtxIndex idx = NtxIndex.open(ntx.getPath())) {
+            // Shared index lock (Harbour hb_ntxIndexLockRead): never walk a tree
+            // another program is in the middle of rewriting.
+            try (NtxIndexLock readLock = NtxIndexLock.shared(ntx.getPath(), lockTimeoutMs);
+                 NtxIndex idx = NtxIndex.open(ntx.getPath())) {
+                if (!idx.isPlain()) {
+                    continue; // UNIQUE / DESCENDING / FOR index: a seek could miss rows
+                }
                 List<KeyTerm> terms = parseSeekTerms(idx.keyExpression(), fields);
                 if (terms.isEmpty()) {
                     continue;
@@ -206,7 +224,7 @@ public final class NtxPlanner {
      * statement. Indexes whose fields don't match the table are skipped.
      */
     public static List<IndexInfo> describeIndexes(String folder, String tableName,
-            List<DBFField> fields) {
+            List<DbfField> fields) {
         List<IndexInfo> out = new ArrayList<>();
         File dir = new File(folder);
         File[] files = dir.listFiles((d, name) -> name.toLowerCase().endsWith(".ntx"));
@@ -274,7 +292,7 @@ public final class NtxPlanner {
      * Only character fields qualify: their key bytes are the value padded with
      * spaces to the field width, which is what we build in {@link #buildPrefix}.
      */
-    private static List<KeyTerm> parseSeekTerms(String keyExpr, List<DBFField> fields) {
+    private static List<KeyTerm> parseSeekTerms(String keyExpr, List<DbfField> fields) {
         List<KeyTerm> terms = new ArrayList<>();
         for (String raw : splitTopLevel(keyExpr, '+')) {
             String term = raw.trim();
@@ -294,7 +312,7 @@ public final class NtxPlanner {
             if (!IDENT.matcher(inner).matches()) {
                 break; // not a bare field -> cannot encode safely
             }
-            DBFField f = findField(fields, inner);
+            DbfField f = findField(fields, inner);
             if (f == null || Character.toUpperCase(f.getType()) != 'C') {
                 break; // unknown, or non-char (numeric/date keys are STR-encoded)
             }
@@ -308,7 +326,7 @@ public final class NtxPlanner {
      * references, peeling off function wrappers (STR/UPPER/SUBS/...). Stops at
      * the uniqueness suffix or the first term that is not a field of this table.
      */
-    private static List<KeyTerm> parseKey(String keyExpr, List<DBFField> fields) {
+    private static List<KeyTerm> parseKey(String keyExpr, List<DbfField> fields) {
         List<KeyTerm> terms = new ArrayList<>();
         for (String raw : splitTopLevel(keyExpr, '+')) {
             String term = raw.trim();
@@ -324,7 +342,7 @@ public final class NtxPlanner {
             if (fieldName == null) {
                 break;
             }
-            DBFField f = findField(fields, fieldName);
+            DbfField f = findField(fields, fieldName);
             if (f == null) {
                 break;
             }
@@ -459,7 +477,7 @@ public final class NtxPlanner {
     // ==================== helpers ====================
 
     private static List<File> ntxFilesFor(String folder, String tableName,
-            List<DBFField> fields) {
+            List<DbfField> fields) {
         List<File> result = new ArrayList<>();
         File dir = new File(folder);
         File[] files = dir.listFiles((d, name) -> name.toLowerCase().endsWith(".ntx"));
@@ -480,8 +498,8 @@ public final class NtxPlanner {
         return result;
     }
 
-    private static DBFField findField(List<DBFField> fields, String name) {
-        for (DBFField f : fields) {
+    private static DbfField findField(List<DbfField> fields, String name) {
+        for (DbfField f : fields) {
             if (f.getName().equalsIgnoreCase(name)) {
                 return f;
             }

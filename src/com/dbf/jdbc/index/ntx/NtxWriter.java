@@ -2,7 +2,6 @@ package com.dbf.jdbc.index.ntx;
 
 import java.io.IOException;
 import java.io.RandomAccessFile;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -14,7 +13,8 @@ import java.util.List;
  *
  * <p>Clipper compatibility: the original 1024-byte header is copied verbatim
  * and only three fields are patched -- the update counter (offset 2), the root
- * page offset (4) and the next-free-page pointer (8). Every other header field
+ * page offset (4) and the free-page list head (8, always 0 for a freshly built
+ * file). Every other header field
  * Clipper wrote (signature, key length/decimals, max items, half page, the key
  * expression, unique/descend flags, ...) is preserved exactly. Pages use the
  * same on-disk layout the reader was verified against: {@code u16 count}, then
@@ -48,14 +48,26 @@ public final class NtxWriter {
     public static void rebuild(String templatePath, String outputPath,
             List<Entry> sortedEntries) throws IOException {
         byte[] header;
-        int keyLen;
-        int entrySize;
-        int maxItems;
         try (NtxIndex tpl = NtxIndex.open(templatePath)) {
             header = tpl.rawPage(0);
-            keyLen = tpl.keyLength();
-            entrySize = tpl.keyEntrySize();
-            maxItems = tpl.maxItems();
+        }
+        rebuild(header, outputPath, sortedEntries);
+    }
+
+    /**
+     * As {@link #rebuild(String, String, List)} but taking the template's
+     * 1024-byte header directly (for callers that already hold the only handle
+     * on the original file).
+     */
+    public static void rebuild(byte[] templateHeader, String outputPath,
+            List<Entry> sortedEntries) throws IOException {
+        byte[] header = templateHeader.clone();
+        int entrySize = u16(header, 12);
+        int keyLen = u16(header, 14);
+        int maxItems = u16(header, 18);
+        if (maxItems < 2 || keyLen < 1 || entrySize < keyLen + 8
+                || 2 + (maxItems + 1) * 2 + (maxItems + 1) * entrySize > NtxIndex.PAGE_SIZE) {
+            throw new IOException("Unsupported NTX layout in template header");
         }
 
         // Build the B-tree in memory, then assign page offsets.
@@ -66,10 +78,14 @@ public final class NtxWriter {
         long rootOffset = root == null ? 0 : root.pageOffset;
         long nextFree = (long) (pages.size() + 1) * NtxIndex.PAGE_SIZE;
 
-        // Patch header: update counter (+1), root offset, next-free pointer.
+        // Patch header: update counter (+1), root offset, free-page list head.
+        // Offset 8 is the head of the FREE-PAGE LIST in Clipper/Harbour
+        // (hb_ntxPageNew), not an end-of-file pointer: a fresh file has no free
+        // pages, so it must be 0 -- otherwise the next page Clipper allocates is
+        // "taken" from beyond the end of the file.
         putU16(header, 2, (u16(header, 2) + 1) & 0xFFFF);
         putU32(header, 4, rootOffset);
-        putU32(header, 8, nextFree);
+        putU32(header, 8, 0);
 
         int entryStart = 2 + (maxItems + 1) * 2;
         try (RandomAccessFile out = new RandomAccessFile(outputPath, "rw")) {
@@ -224,9 +240,15 @@ public final class NtxWriter {
         int count = node.keys.size();
         putU16(page, 0, count);
 
+        // Every one of the maxItems+1 slot offsets must be valid, not just the
+        // used ones: Clipper/Harbour take a NEW key's storage location from the
+        // offset in the first unused slot (hb_ntxPageKeyAdd), so a zero there
+        // would make the next insert by METRO overwrite this page's header.
+        for (int i = 0; i <= maxItems; i++) {
+            putU16(page, 2 + i * 2, entryStart + i * entrySize);
+        }
         for (int i = 0; i <= count; i++) {
             int slot = entryStart + i * entrySize;
-            putU16(page, 2 + i * 2, slot);
 
             long child = node.leaf ? 0 : node.children.get(i).pageOffset;
             putU32(page, slot, child);
@@ -260,10 +282,5 @@ public final class NtxWriter {
         b[off + 1] = (byte) ((v >>> 8) & 0xFF);
         b[off + 2] = (byte) ((v >>> 16) & 0xFF);
         b[off + 3] = (byte) ((v >>> 24) & 0xFF);
-    }
-
-    /** Convenience: the exact key bytes a string contributes (ISO-8859-1). */
-    public static byte[] keyBytes(String s) {
-        return s.getBytes(StandardCharsets.ISO_8859_1);
     }
 }

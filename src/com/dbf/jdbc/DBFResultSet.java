@@ -26,20 +26,22 @@ import java.util.Calendar;
 import java.util.List;
 import java.util.Map;
 
-import com.dbf.jdbc.dbf.DBFField;
-import com.dbf.jdbc.dbf.DBFReader;
+import com.dbf.jdbc.engine.expr.FilterEngine;
+import com.dbf.jdbc.engine.operator.FieldAwareStream;
+import com.dbf.jdbc.engine.operator.ProjectedReaderStream;
+import com.dbf.jdbc.engine.operator.RowStream;
 import com.dbf.jdbc.error.SQLExceptionFactory;
-import com.dbf.jdbc.execution.streaming.RowStream;
-import com.dbf.jdbc.parser.ast.SelectNode;
-import com.dbf.jdbc.resultset.FilterEngine;
-import com.dbf.jdbc.resultset.RowProjector;
+import com.dbf.jdbc.result.RowProjector;
+import com.dbf.jdbc.sql.ast.SelectNode;
+import com.dbf.jdbc.storage.DbfField;
+import com.dbf.jdbc.storage.DbfReader;
 
 /**
  * STREAMING ResultSet - NEVER loads all rows into memory
  */
 public class DBFResultSet implements ResultSet {
-    // For DBFReader-based execution
-    private DBFReader reader;
+    // For DbfReader-based execution
+    private DbfReader reader;
     private RowProjector projector;
     private FilterEngine filter;
     
@@ -75,9 +77,9 @@ public class DBFResultSet implements ResultSet {
     // ==================== Constructors ====================
     
     /**
-     * Constructor for DBFReader-based execution (traditional)
+     * Constructor for DbfReader-based execution (traditional)
      */
-    public DBFResultSet(DBFReader reader, SelectNode selectNode) throws SQLException {
+    public DBFResultSet(DbfReader reader, SelectNode selectNode) throws SQLException {
         this.reader = reader;
         this.rowStream = null;
         this.isStreamingFromOperator = false;
@@ -94,7 +96,7 @@ public class DBFResultSet implements ResultSet {
 
         // Column pruning (same rules as the streaming path): decode only the
         // selected + WHERE columns; null = SELECT * / unresolved -> decode all.
-        this.neededColumns = com.dbf.jdbc.execution.streaming.ProjectedReaderStream
+        this.neededColumns = ProjectedReaderStream
             .computeNeeded(reader.getHeader().getFields(), selectNode, projector);
 
         // Note: ORDER BY never reaches this constructor - DBFStatement routes
@@ -128,7 +130,7 @@ public class DBFResultSet implements ResultSet {
         if (neededColumns != null) {
             return reader.getCurrentRowPruned(neededColumns);
         }
-        List<DBFField> fields = reader.getHeader().getFields();
+        List<DbfField> fields = reader.getHeader().getFields();
         Object[] row = new Object[fields.size()];
         for (int i = 0; i < fields.size(); i++) {
             row[i] = reader.getValue(i);
@@ -270,16 +272,6 @@ public class DBFResultSet implements ResultSet {
         return value;
     }
 
-    private boolean isRecnoColumn(int columnIndex) {
-        // Check if this is the RECNO() pseudo-column
-        // You can implement this by having a special column name like "RECNO"
-        if (projector != null && columnIndex <= projector.getColumnCount()) {
-            String colName = projector.getColumnLabel(columnIndex);
-            return "RECNO".equalsIgnoreCase(colName) || "RECNO()".equalsIgnoreCase(colName);
-        }
-        return false;
-    }
-    
     private Number getNumber(int columnIndex) throws SQLException {
         Object v = getValue(columnIndex);
         if (v == null) return null;
@@ -488,7 +480,7 @@ public class DBFResultSet implements ResultSet {
             return new DBFResultSetMetaData(this, reader.getHeader().getFields(), 
                 projector.getSelectedColumnIndexes(), projector.getColumnLabels());
         } else if (rowStream != null) {
-            List<DBFField> fields = streamFields(rowStream);
+            List<DbfField> fields = streamFields(rowStream);
             String[] colNames = rowStream.getColumnNames();
             List<Integer> allIndexes = new ArrayList<>();
             for (int i = 0; i < colNames.length; i++) {
@@ -503,17 +495,17 @@ public class DBFResultSet implements ResultSet {
      * Field definitions for a stream's columns: real ones when the stream is
      * field-aware, otherwise generic character fields.
      */
-    private static List<DBFField> streamFields(RowStream stream) {
-        if (stream instanceof com.dbf.jdbc.execution.streaming.FieldAwareStream) {
-            List<DBFField> fields =
-                ((com.dbf.jdbc.execution.streaming.FieldAwareStream) stream).getFields();
+    private static List<DbfField> streamFields(RowStream stream) {
+        if (stream instanceof FieldAwareStream) {
+            List<DbfField> fields =
+                ((FieldAwareStream) stream).getFields();
             if (fields != null && fields.size() == stream.getColumnNames().length) {
                 return fields;
             }
         }
-        List<DBFField> dummyFields = new ArrayList<>();
+        List<DbfField> dummyFields = new ArrayList<>();
         for (String name : stream.getColumnNames()) {
-            DBFField field = new DBFField();
+            DbfField field = new DbfField();
             field.setName(name);
             field.setType('C');
             field.setLength(255);
@@ -704,6 +696,4 @@ public class DBFResultSet implements ResultSet {
             throw SQLExceptionFactory.resultSetClosed();
         }
     }
-    
-    public RowProjector getProjector() { return projector; }
 }

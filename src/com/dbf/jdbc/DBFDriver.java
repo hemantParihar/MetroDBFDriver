@@ -5,6 +5,8 @@ import java.sql.*;
 import java.util.Properties;
 import java.util.logging.Logger;
 
+import com.dbf.jdbc.lock.LockScheme;
+
 /**
  * JDBC Driver for DBF (dBase/FoxPro) files
  * 
@@ -62,8 +64,17 @@ public class DBFDriver implements Driver {
             throw new SQLException("Invalid DBF directory: " + path);
         }
 
-        // Get charset from properties or default to UTF-8
+        // Get charset from properties or default to UTF-8. Reject an unknown name
+        // up front: silently falling back would decode (and on UPDATE re-encode)
+        // text in the wrong code page.
         String charset = merged.getProperty("charset", "UTF-8");
+        try {
+            java.nio.charset.Charset.forName(charset.trim());
+        } catch (RuntimeException e) {
+            throw new SQLException("Unsupported charset '" + charset
+                + "' (use e.g. Cp437, Cp850, Cp1252, ISO-8859-1 or UTF-8)", "HY024", e);
+        }
+        charset = charset.trim();
 
         DBFConnection conn = new DBFConnection(path, charset);
 
@@ -82,8 +93,20 @@ public class DBFDriver implements Driver {
         // .dbf) so writes coordinate with a running Clipper app (e.g. METRO).
         // "clipper2" = ntxlock2 large-file scheme; "sidecar"/"none" = the private
         // <table>.dbf.lck file (no coordination with native apps).
-        conn.setLockScheme(com.dbf.jdbc.tx.LockScheme.parse(
+        conn.setLockScheme(LockScheme.parse(
             merged.getProperty("lockScheme", merged.getProperty("lock"))));
+
+        // How long a write waits for a record/table locked by another program
+        // (e.g. a METRO user editing that record) before failing with HYT00.
+        String timeout = merged.getProperty("lockTimeout");
+        if (timeout != null && !timeout.trim().isEmpty()) {
+            try {
+                conn.setLockTimeout(Long.parseLong(timeout.trim()));
+            } catch (NumberFormatException e) {
+                throw new SQLException("Invalid lockTimeout '" + timeout
+                    + "' (milliseconds; -1 = wait forever, 0 = no wait)", "HY024", e);
+            }
+        }
         return conn;
     }
 
@@ -101,19 +124,36 @@ public class DBFDriver implements Driver {
     
     @Override
     public DriverPropertyInfo[] getPropertyInfo(String url, Properties info) throws SQLException {
-        return new DriverPropertyInfo[] {
-            new DriverPropertyInfo("charset", "UTF-8")
-        };
+        DriverPropertyInfo charset = new DriverPropertyInfo("charset", "UTF-8");
+        charset.description = "Code page of CHAR/MEMO data (Clipper data is often Cp437/Cp850/Cp1252)";
+        DriverPropertyInfo lockScheme = new DriverPropertyInfo("lockScheme", "clipper");
+        lockScheme.description = "Write locking: clipper (DBFNTX), clipper2 (ntxlock2) or sidecar";
+        lockScheme.choices = new String[] { "clipper", "clipper2", "sidecar" };
+        DriverPropertyInfo lockTimeout = new DriverPropertyInfo("lockTimeout",
+            String.valueOf(DBFConnection.DEFAULT_LOCK_TIMEOUT_MS));
+        lockTimeout.description = "Max ms to wait for a locked record/table (-1 = forever, 0 = no wait)";
+        DriverPropertyInfo indexRead = new DriverPropertyInfo("indexRead", "off");
+        indexRead.description = "Use Clipper .NTX indexes to answer queries";
+        indexRead.choices = new String[] { "on", "off" };
+        DriverPropertyInfo indexWrite = new DriverPropertyInfo("indexWrite", "off");
+        indexWrite.description = "Maintain Clipper .NTX indexes on INSERT/UPDATE/DELETE";
+        indexWrite.choices = new String[] { "on", "off" };
+        return new DriverPropertyInfo[] { charset, lockScheme, lockTimeout, indexRead, indexWrite };
     }
     
+    /** Driver version -- single source of truth (also used by DatabaseMetaData). See CHANGELOG.md. */
+    public static final String VERSION = "1.2.0";
+    public static final int MAJOR_VERSION = 1;
+    public static final int MINOR_VERSION = 2;
+
     @Override
     public int getMajorVersion() {
-        return 1;
+        return MAJOR_VERSION;
     }
-    
+
     @Override
     public int getMinorVersion() {
-        return 0;
+        return MINOR_VERSION;
     }
     
     @Override

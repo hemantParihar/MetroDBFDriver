@@ -9,6 +9,9 @@ import java.sql.Clob;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 
+/**
+ * In-memory {@link java.sql.Clob} over a memo (M) field value.
+ */
 public class DBFClob implements Clob {
     private String data;
     private boolean closed = false;

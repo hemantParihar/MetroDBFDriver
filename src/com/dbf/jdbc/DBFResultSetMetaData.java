@@ -1,19 +1,25 @@
 package com.dbf.jdbc;
 
-import com.dbf.jdbc.dbf.DBFField;
-import com.dbf.jdbc.resultset.core.RowMapper;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Types;
 import java.util.List;
 
+import com.dbf.jdbc.storage.DbfField;
+import com.dbf.jdbc.storage.DbfType;
+
+/**
+ * {@link java.sql.ResultSetMetaData} of a query result. Column types come from
+ * {@link com.dbf.jdbc.storage.DbfType} for table fields and from the computed value type for
+ * expressions and aggregates.
+ */
 public class DBFResultSetMetaData implements ResultSetMetaData {
     private final DBFResultSet resultSet;
-    private final List<DBFField> fields;
+    private final List<DbfField> fields;
     private final List<Integer> selectedColumns;
     private final List<String> columnLabels;
     
-    public DBFResultSetMetaData(DBFResultSet resultSet, List<DBFField> fields, 
+    public DBFResultSetMetaData(DBFResultSet resultSet, List<DbfField> fields, 
                                  List<Integer> selectedColumns, List<String> columnLabels) {
         this.resultSet = resultSet;
         this.fields = fields;
@@ -22,10 +28,10 @@ public class DBFResultSetMetaData implements ResultSetMetaData {
     }
     
     // RECNO() is a synthetic 1-based row number, not a stored field.
-    private static final DBFField RECNO_FIELD = createRecnoField();
+    private static final DbfField RECNO_FIELD = createRecnoField();
 
-    private static DBFField createRecnoField() {
-        DBFField f = new DBFField();
+    private static DbfField createRecnoField() {
+        DbfField f = new DbfField();
         f.setName("RECNO");
         f.setType('I');   // integer
         f.setLength(10);  // fits a 32-bit record number
@@ -33,7 +39,7 @@ public class DBFResultSetMetaData implements ResultSetMetaData {
         return f;
     }
 
-    private DBFField getField(int column) throws SQLException {
+    private DbfField getField(int column) throws SQLException {
         if (fields == null || column < 1 || column > selectedColumns.size()) {
             throw new SQLException("Invalid column index: " + column);
         }
@@ -162,7 +168,7 @@ public class DBFResultSetMetaData implements ResultSetMetaData {
             return "INTEGER";
         }
         // Memo fields report the Jet/Access type name "MEMO" (they map to
-        // LONGVARCHAR + java.lang.String; see com.dbf.jdbc.dbf.DbfType).
+        // LONGVARCHAR + java.lang.String; see DbfType).
         if (Character.toUpperCase(getField(column).getType()) == 'M') {
             return "MEMO";
         }
@@ -228,8 +234,8 @@ public class DBFResultSetMetaData implements ResultSetMetaData {
 //        }
 //    }
     private int mapTypeToSQL(char dbfType) {
-        // Single source of truth: see com.dbf.jdbc.dbf.DbfType
-        return com.dbf.jdbc.dbf.DbfType.sqlType(dbfType);
+        // Single source of truth: see DbfType
+        return DbfType.sqlType(dbfType);
     }
     
 //    @Override
@@ -259,8 +265,8 @@ public class DBFResultSetMetaData implements ResultSetMetaData {
 //    }
     
     private String mapTypeToClass(char dbfType) {
-        // Single source of truth: see com.dbf.jdbc.dbf.DbfType
-        return com.dbf.jdbc.dbf.DbfType.javaClassName(dbfType);
+        // Single source of truth: see DbfType
+        return DbfType.javaClassName(dbfType);
     }
     
     @Override

@@ -1,36 +1,50 @@
 package com.dbf.jdbc.index.ntx;
 
-import com.dbf.jdbc.dbf.DBFField;
-import com.dbf.jdbc.dbf.DBFReader;
-
 import java.io.File;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.OpenOption;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+
+import com.dbf.jdbc.storage.DbfField;
+import com.dbf.jdbc.storage.DbfReader;
 
 /**
- * Keeps a table's {@code .NTX} indexes in step with its DBF after a write.
+ * Keeps a table's {@code .NTX} indexes in step with its DBF after a write,
+ * safely while Clipper/Harbour programs (e.g. METRO) use the same indexes.
  *
- * <p>Safety first (the user must never have a corrupted index): an index is
- * maintained only when (a) its key expression is fully supported by
- * {@link NtxKeyEvaluator} and references only this table's fields, and (b) a
- * sample of its existing entries reproduces exactly -- which proves the index
- * currently belongs to this table and is consistent. Anything else (stale,
- * foreign, or using an unsupported function) is left untouched.
+ * <p>Which indexes: only a plain index (not UNIQUE / DESCENDING / FOR) whose
+ * key expression {@link NtxKeyEvaluator} reproduces exactly and whose existing
+ * entries match the table (a sample is re-computed) -- proving the index
+ * belongs to this table and is current. Anything else is left untouched and
+ * reported as skipped.
  *
- * <p>Each maintained index is rebuilt to a temp file, re-read and checked
- * against the intended key set, then atomically renamed over the original. A
- * failure at any step leaves the original index in place.
+ * <p>How (the shared-mode protocol of Harbour's DBFNTX): each index is changed
+ * <em>in place</em> while holding its exclusive index lock
+ * ({@link NtxIndexLock}), by {@link NtxUpdater} (free-list aware page
+ * allocation, complete B-tree deletes). The new tree is re-read and checked
+ * before the lock is released; if the check fails every page is restored from
+ * the updater's journal. No temp-file rename is ever used on a shared index
+ * (on Windows a rename fails while another program has the file open).
  *
- * <p>This is the full-rebuild path. {@code rebuildAll} is also the fallback an
- * incremental updater drops back to when its own read-back check fails.
+ * <p>A full rebuild is used only as a last resort and only when nobody else
+ * has the index open (checked by opening it without sharing); otherwise the
+ * index is reported as failed so the caller can warn that a REINDEX is needed.
+ * Nothing here ever throws: index upkeep must not fail the user's DML.
  */
 public final class NtxMaintainer {
+
+    /** Default wait for an index another program is updating. */
+    public static final long DEFAULT_LOCK_TIMEOUT_MS = 10_000;
 
     /** Entries sampled when deciding whether an index is consistent/ours. */
     private static final int SAMPLE = 256;
@@ -38,442 +52,430 @@ public final class NtxMaintainer {
     private NtxMaintainer() {
     }
 
-    /**
-     * Rebuilds every maintainable index of {@code table} in {@code folder}.
-     * Never throws: index upkeep must not fail the user's DML. Returns the
-     * names of the indexes actually updated.
-     */
-    public static List<String> rebuildAll(String folder, String table, Charset charset) {
-        List<String> updated = new ArrayList<>();
-        File dbf = resolveDbf(folder, table);
-        if (dbf == null) {
-            return updated;
-        }
-        File[] ntxFiles = new File(folder).listFiles(
-            (d, n) -> n.toLowerCase().endsWith(".ntx"));
-        if (ntxFiles == null || ntxFiles.length == 0) {
-            return updated;
-        }
-        try (DBFReader reader = new DBFReader(dbf.getPath(), charset)) {
-            List<DBFField> fields = reader.getHeader().getFields();
-            NtxKeyEvaluator evaluator = new NtxKeyEvaluator(fields);
+    /** What happened to each index of the table. */
+    public static final class Report {
+        /** Indexes that were brought up to date. */
+        public final List<String> updated = new ArrayList<>();
+        /** Indexes deliberately not touched ("NAME: reason"). */
+        public final List<String> skipped = new ArrayList<>();
+        /** Maintainable indexes that could NOT be updated -- now out of date ("NAME: reason"). */
+        public final List<String> failed = new ArrayList<>();
+    }
 
-            for (File ntx : ntxFiles) {
-                try {
-                    if (maintainOne(ntx, reader, evaluator)) {
-                        updated.add(ntx.getName());
-                    }
-                } catch (IOException | RuntimeException e) {
-                    // Skip this index; never corrupt and never fail the DML.
-                }
-            }
-        } catch (IOException e) {
-            // Could not open the table; leave all indexes untouched.
-        }
-        return updated;
+    // ==================== public API ====================
+
+    /**
+     * Adds the keys of {@code newRecnos} (just appended) to every maintainable
+     * index of {@code table}. Never throws.
+     */
+    public static Report insertKeys(String folder, String table, Charset charset,
+            long[] newRecnos, long lockTimeoutMs) {
+        return insertKeys(folder, table, charset, newRecnos, lockTimeoutMs, null);
     }
 
     /**
-     * Incrementally inserts the keys for {@code newRecnos} into each maintainable
-     * index of {@code table} (the fast path for INSERT). Each index is updated
-     * in place, then re-read and checked (valid, sorted, grew by exactly the
-     * number of inserts, new keys present); if the check fails the index is
-     * restored from a pre-update backup and fully rebuilt. Never throws.
+     * As above. {@code recordLocked} (may be null) tells whether a record is
+     * currently locked by another program: such a record's data may already be
+     * new while its index entry is still being updated, so it is not evidence
+     * of a stale index.
      */
+    public static Report insertKeys(String folder, String table, Charset charset,
+            long[] newRecnos, long lockTimeoutMs, java.util.function.LongPredicate recordLocked) {
+        return run(folder, table, charset, newRecnos, Mode.INSERT, lockTimeoutMs, recordLocked);
+    }
+
+    /**
+     * Re-keys {@code changedRecnos} (just updated) in every maintainable index
+     * of {@code table}: for each record whose key changed, the old entry is
+     * deleted and the new one inserted. Never throws.
+     */
+    public static Report updateKeys(String folder, String table, Charset charset,
+            long[] changedRecnos, long lockTimeoutMs) {
+        return updateKeys(folder, table, charset, changedRecnos, lockTimeoutMs, null);
+    }
+
+    /** As above, with an in-flight record probe (see {@link #insertKeys}). */
+    public static Report updateKeys(String folder, String table, Charset charset,
+            long[] changedRecnos, long lockTimeoutMs, java.util.function.LongPredicate recordLocked) {
+        return run(folder, table, charset, changedRecnos, Mode.UPDATE, lockTimeoutMs, recordLocked);
+    }
+
+    /**
+     * Fully rebuilds every maintainable index of {@code table} -- only those no
+     * other program has open. Never throws.
+     */
+    public static Report rebuildAll(String folder, String table, Charset charset, long lockTimeoutMs) {
+        return run(folder, table, charset, new long[0], Mode.REBUILD, lockTimeoutMs, null);
+    }
+
+    /** Legacy signature: incremental insert with the default timeout; names of updated indexes. */
     public static List<String> insertKeys(String folder, String table, Charset charset,
             long[] newRecnos) {
-        List<String> updated = new ArrayList<>();
-        if (newRecnos == null || newRecnos.length == 0) {
-            return updated;
-        }
-        File dbf = resolveDbf(folder, table);
-        if (dbf == null) {
-            return updated;
-        }
-        File[] ntxFiles = new File(folder).listFiles(
-            (d, n) -> n.toLowerCase().endsWith(".ntx"));
-        if (ntxFiles == null || ntxFiles.length == 0) {
-            return updated;
-        }
-        try (DBFReader reader = new DBFReader(dbf.getPath(), charset)) {
-            NtxKeyEvaluator evaluator = new NtxKeyEvaluator(reader.getHeader().getFields());
-            for (File ntx : ntxFiles) {
-                try {
-                    if (insertIntoOne(ntx, reader, evaluator, newRecnos)) {
-                        updated.add(ntx.getName());
-                    }
-                } catch (IOException | RuntimeException e) {
-                    // Never corrupt, never fail the DML.
-                }
-            }
-        } catch (IOException e) {
-            // table unreadable -> leave indexes alone
-        }
-        return updated;
+        return insertKeys(folder, table, charset, newRecnos, DEFAULT_LOCK_TIMEOUT_MS).updated;
     }
 
-    /**
-     * Incrementally re-keys {@code changedRecnos} in each maintainable index
-     * (the fast path for UPDATE): for each record whose key changed, remove the
-     * old key and insert the new one. Indexes where no key changed are skipped.
-     * Self-checks and falls back to a full rebuild per index on any anomaly.
-     */
+    /** Legacy signature: incremental update with the default timeout; names of updated indexes. */
     public static List<String> updateKeys(String folder, String table, Charset charset,
             long[] changedRecnos) {
-        List<String> updated = new ArrayList<>();
-        if (changedRecnos == null || changedRecnos.length == 0) {
-            return updated;
+        return updateKeys(folder, table, charset, changedRecnos, DEFAULT_LOCK_TIMEOUT_MS).updated;
+    }
+
+    /** Legacy signature: full rebuild with the default timeout; names of updated indexes. */
+    public static List<String> rebuildAll(String folder, String table, Charset charset) {
+        return rebuildAll(folder, table, charset, DEFAULT_LOCK_TIMEOUT_MS).updated;
+    }
+
+    /** Convenience overload defaulting to ISO-8859-1 (xBase code page). */
+    public static List<String> rebuildAll(String folder, String table) {
+        return rebuildAll(folder, table, StandardCharsets.ISO_8859_1);
+    }
+
+    // ==================== driver ====================
+
+    private enum Mode { INSERT, UPDATE, REBUILD }
+
+    private static Report run(String folder, String table, Charset charset, long[] recnos,
+            Mode mode, long lockTimeoutMs, java.util.function.LongPredicate recordLocked) {
+        Report report = new Report();
+        if (mode != Mode.REBUILD && (recnos == null || recnos.length == 0)) {
+            return report;
         }
         File dbf = resolveDbf(folder, table);
         if (dbf == null) {
-            return updated;
+            return report;
         }
-        File[] ntxFiles = new File(folder).listFiles(
-            (d, n) -> n.toLowerCase().endsWith(".ntx"));
+        File[] ntxFiles = new File(folder).listFiles((d, n) -> n.toLowerCase().endsWith(".ntx"));
         if (ntxFiles == null || ntxFiles.length == 0) {
-            return updated;
+            return report;
         }
-        try (DBFReader reader = new DBFReader(dbf.getPath(), charset)) {
+        java.util.Arrays.sort(ntxFiles);
+        try (DbfReader reader = new DbfReader(dbf.getPath(), charset)) {
             NtxKeyEvaluator evaluator = new NtxKeyEvaluator(reader.getHeader().getFields());
             for (File ntx : ntxFiles) {
                 try {
-                    if (updateOne(ntx, reader, evaluator, changedRecnos)) {
-                        updated.add(ntx.getName());
-                    }
+                    maintainOne(ntx, reader, evaluator, recnos, mode, lockTimeoutMs, recordLocked,
+                        dbf, charset, report);
                 } catch (IOException | RuntimeException e) {
-                    // never corrupt, never fail the DML
+                    report.failed.add(ntx.getName() + ": " + e.getMessage());
                 }
             }
-        } catch (IOException e) {
-            // table unreadable -> leave indexes alone
+        } catch (IOException | RuntimeException e) {
+            report.failed.add(table + ": table could not be read for index maintenance ("
+                + e.getMessage() + ")");
         }
-        return updated;
+        return report;
     }
 
-    private static boolean updateOne(File ntx, DBFReader reader,
-            NtxKeyEvaluator evaluator, long[] changedRecnos) throws IOException {
+    private static void maintainOne(File ntx, DbfReader reader, NtxKeyEvaluator evaluator,
+            long[] recnos, Mode mode, long lockTimeoutMs, java.util.function.LongPredicate recordLocked,
+            File dbf, Charset charset, Report report) throws IOException {
+        String name = ntx.getName();
+        String path = ntx.getPath();
+
+        // Header-only pre-check (no lock needed: REINDEX would rewrite the whole
+        // file, and the key/flags of an index never change otherwise). This also
+        // keeps us from locking indexes that belong to other tables.
         String keyExpr;
-        java.util.Set<Long> targets = new java.util.HashSet<>();
+        try (NtxIndex idx = NtxIndex.open(path)) {
+            keyExpr = idx.keyExpression();
+            if (!idx.isPlain()) {
+                report.skipped.add(name + ": UNIQUE/DESCENDING/FOR indexes are not maintained");
+                return;
+            }
+        }
+        if (!evaluator.canEvaluate(keyExpr, 1)) {
+            return; // another table's index, or a function we don't reproduce
+        }
+
+        if (mode == Mode.REBUILD) {
+            if (rebuildExclusive(ntx, reader, evaluator, keyExpr)) {
+                report.updated.add(name);
+            } else {
+                report.failed.add(name + ": in use by another program; not rebuilt");
+            }
+            return;
+        }
+
+        boolean needsRebuild;
+        String problem;
+        Set<Long> beingChanged = new HashSet<>();
+        if (mode == Mode.UPDATE) {
+            for (long r : recnos) {
+                beingChanged.add(r);
+            }
+        }
+        try (NtxIndexLock lock = NtxIndexLock.exclusive(path, lockTimeoutMs)) {
+            Change change;
+            try (NtxIndex idx = NtxIndex.open(path)) {
+                Fit fit = sampleFit(idx, reader, evaluator, keyExpr, beingChanged, recordLocked,
+                    recno -> freshKey(dbf, charset, evaluator, keyExpr, recno));
+                if (fit == Fit.FOREIGN) {
+                    report.skipped.add(name + ": belongs to another table");
+                    return;
+                }
+                if (fit == Fit.STALE) {
+                    change = new Change();
+                    change.problem = "index is out of date (entries don't match the table's data)";
+                } else {
+                    change = mode == Mode.INSERT
+                        ? planInsert(idx, reader, evaluator, keyExpr, recnos)
+                        : planUpdate(idx, reader, evaluator, keyExpr, recnos);
+                }
+            }
+            if (change.isEmpty()) {
+                return; // no indexed field changed for this index
+            }
+            if (change.problem != null) {
+                needsRebuild = true;
+                problem = change.problem;
+            } else {
+                NtxUpdater updater = new NtxUpdater(lock.file());
+                try {
+                    boolean clean = true;
+                    for (int i = 0; i < change.removeKeys.size() && clean; i++) {
+                        clean = updater.delete(change.removeKeys.get(i), change.removeRecnos.get(i));
+                    }
+                    for (int i = 0; i < change.addKeys.size() && clean; i++) {
+                        updater.insert(change.addKeys.get(i), change.addRecnos.get(i));
+                    }
+                    if (clean) {
+                        updater.flushHeader();
+                        if (verify(path, change)) {
+                            updater.commit();
+                            report.updated.add(name);
+                            return;
+                        }
+                        problem = "verification of the updated index failed";
+                    } else {
+                        problem = "an old key was not found in the index";
+                    }
+                    updater.rollback();
+                    needsRebuild = true;
+                } catch (IOException | RuntimeException e) {
+                    updater.rollback();
+                    needsRebuild = true;
+                    problem = e.getMessage();
+                }
+            }
+        }
+        // The lock (and our handle) are released here: a rebuild needs the file
+        // with no other handle open, including our own.
+        if (needsRebuild && rebuildExclusive(ntx, reader, evaluator, keyExpr)) {
+            report.updated.add(name);
+        } else if (needsRebuild) {
+            report.failed.add(name + ": " + problem
+                + "; index left unchanged and is now out of date -- rebuild it (REINDEX)");
+        }
+    }
+
+    // ==================== change planning (under the index lock) ====================
+
+    /** Keys to delete and keys to add for one index. */
+    private static final class Change {
+        final List<byte[]> removeKeys = new ArrayList<>();
+        final List<Long> removeRecnos = new ArrayList<>();
+        final List<byte[]> addKeys = new ArrayList<>();
+        final List<Long> addRecnos = new ArrayList<>();
+        long expectedCount;
+        String problem; // set when the index is inconsistent with the table
+
+        boolean isEmpty() {
+            return problem == null && removeKeys.isEmpty() && addKeys.isEmpty();
+        }
+    }
+
+    private static Change planInsert(NtxIndex idx, DbfReader reader, NtxKeyEvaluator evaluator,
+            String keyExpr, long[] newRecnos) throws IOException {
+        Change c = new Change();
+        // No "keys vs. rows" staleness check here: another program's append
+        // writes the record before taking the index lock, so a momentarily
+        // short index is normal under concurrency, not a sign of staleness.
+        long before = countAll(idx);
+        for (long recno : newRecnos) {
+            byte[] key = keyFor(reader, evaluator, keyExpr, recno);
+            if (key == null) {
+                c.problem = "key of new record " + recno + " could not be computed";
+                return c;
+            }
+            c.addKeys.add(padTo(key, idx.keyLength()));
+            c.addRecnos.add(recno);
+        }
+        c.expectedCount = before + newRecnos.length;
+        return c;
+    }
+
+    private static Change planUpdate(NtxIndex idx, DbfReader reader, NtxKeyEvaluator evaluator,
+            String keyExpr, long[] changedRecnos) throws IOException {
+        Change c = new Change();
+        Set<Long> targets = new HashSet<>();
         for (long r : changedRecnos) {
             targets.add(r);
         }
         java.util.Map<Long, byte[]> oldKeys = new java.util.HashMap<>();
-        long before;
-        try (NtxIndex idx = NtxIndex.open(ntx.getPath())) {
-            keyExpr = idx.keyExpression();
-            if (!evaluator.canEvaluate(keyExpr, 1) || !sampleConsistent(idx, reader, evaluator, keyExpr)) {
-                return false;
-            }
-            // Single walk: capture the current (old) key for each changed recno.
-            long[] count = {0};
-            idx.forEach(e -> {
-                count[0]++;
-                if (targets.contains(e.recordNumber)) {
-                    oldKeys.put(e.recordNumber, e.key);
-                }
-                return true;
-            });
-            before = count[0];
-        }
-
-        // Determine which recnos actually changed key (others need no work).
-        List<byte[]> newKeyList = new ArrayList<>();
-        List<Long> changeRecnos = new ArrayList<>();
-        List<byte[]> oldKeyList = new ArrayList<>();
-        for (long recno : changedRecnos) {
-            byte[] oldKey = oldKeys.get(recno);
-            if (oldKey == null) {
-                return rebuildOne(ntx, reader, evaluator, keyExpr); // index missing this recno
-            }
-            reader.absolute((int) recno);
-            byte[] newKey = evaluator.evaluate(keyExpr, name -> rawOrTyped(reader, name), recno);
-            if (newKey == null) {
-                return rebuildOne(ntx, reader, evaluator, keyExpr);
-            }
-            if (NtxWriter.compare(oldKey, padTo(newKey, oldKey.length)) != 0) {
-                changeRecnos.add(recno);
-                oldKeyList.add(oldKey);
-                newKeyList.add(newKey);
-            }
-        }
-        if (changeRecnos.isEmpty()) {
-            return false; // indexed fields unchanged for this index
-        }
-
-        Path original = ntx.toPath();
-        Path backup = original.resolveSibling(ntx.getName() + ".bak");
-        Files.copy(original, backup, StandardCopyOption.REPLACE_EXISTING);
-        try {
-            boolean clean = true;
-            try (NtxUpdater updater = new NtxUpdater(ntx.getPath())) {
-                for (int i = 0; i < changeRecnos.size() && clean; i++) {
-                    if (!updater.delete(oldKeyList.get(i), changeRecnos.get(i))) {
-                        clean = false; // hard delete case -> fall back
-                    } else {
-                        updater.insert(newKeyList.get(i), changeRecnos.get(i));
-                    }
-                }
-            }
-            if (clean && updateLooksValid(ntx.getPath(), before, newKeyList, changeRecnos)) {
-                Files.deleteIfExists(backup);
-                return true;
-            }
-            Files.copy(backup, original, StandardCopyOption.REPLACE_EXISTING);
-        } catch (IOException | RuntimeException e) {
-            Files.copy(backup, original, StandardCopyOption.REPLACE_EXISTING);
-        } finally {
-            Files.deleteIfExists(backup);
-        }
-        return rebuildOne(ntx, reader, evaluator, keyExpr);
-    }
-
-    /** Post-update check: valid, sorted, size unchanged, each new key present. */
-    private static boolean updateLooksValid(String path, long expectedCount,
-            List<byte[]> newKeys, List<Long> recnos) throws IOException {
         long[] count = {0};
-        byte[][] prev = {null};
-        boolean[] sorted = {true};
-        java.util.Set<String> present = new java.util.HashSet<>();
-        try (NtxIndex idx = NtxIndex.open(path)) {
-            idx.forEach(e -> {
-                count[0]++;
-                if (prev[0] != null && NtxWriter.compare(prev[0], e.key) > 0) {
-                    sorted[0] = false;
-                    return false;
-                }
-                prev[0] = e.key;
-                present.add(e.recordNumber + ":" + new String(e.key,
-                    java.nio.charset.StandardCharsets.ISO_8859_1));
-                return true;
-            });
-        }
-        if (!sorted[0] || count[0] != expectedCount) {
-            return false;
-        }
-        for (int i = 0; i < newKeys.size(); i++) {
-            String token = recnos.get(i) + ":" + new String(padTo(newKeys.get(i),
-                newKeys.get(i).length), java.nio.charset.StandardCharsets.ISO_8859_1);
-            if (!present.contains(token)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private static byte[] padTo(byte[] in, int len) {
-        if (in.length == len) {
-            return in;
-        }
-        byte[] k = new byte[len];
-        int n = Math.min(in.length, len);
-        System.arraycopy(in, 0, k, 0, n);
-        for (int i = n; i < len; i++) {
-            k[i] = ' ';
-        }
-        return k;
-    }
-
-    private static boolean insertIntoOne(File ntx, DBFReader reader,
-            NtxKeyEvaluator evaluator, long[] newRecnos) throws IOException {
-        String keyExpr;
-        long before;
-        try (NtxIndex idx = NtxIndex.open(ntx.getPath())) {
-            keyExpr = idx.keyExpression();
-            if (!evaluator.canEvaluate(keyExpr, 1) || !sampleConsistent(idx, reader, evaluator, keyExpr)) {
-                return false;
-            }
-            before = countAll(idx);
-        }
-
-        // Compute the new keys.
-        List<NtxWriter.Entry> added = new ArrayList<>();
-        for (long recno : newRecnos) {
-            reader.absolute((int) recno);
-            byte[] key = evaluator.evaluate(keyExpr, name -> rawOrTyped(reader, name), recno);
-            if (key == null) {
-                return false; // shouldn't happen (canEvaluate passed) -> bail to caller
-            }
-            added.add(new NtxWriter.Entry(key, recno));
-        }
-
-        // Back up the file so a bad incremental attempt can be undone.
-        Path original = ntx.toPath();
-        Path backup = original.resolveSibling(ntx.getName() + ".bak");
-        Files.copy(original, backup, StandardCopyOption.REPLACE_EXISTING);
-        try {
-            try (NtxUpdater updater = new NtxUpdater(ntx.getPath())) {
-                for (NtxWriter.Entry e : added) {
-                    updater.insert(e.key, e.recno);
-                }
-            }
-            if (incrementLooksValid(ntx.getPath(), before + added.size(), added)) {
-                Files.deleteIfExists(backup);
-                return true;
-            }
-            // Something is off: restore and rebuild from scratch.
-            Files.copy(backup, original, StandardCopyOption.REPLACE_EXISTING);
-        } catch (IOException | RuntimeException e) {
-            Files.copy(backup, original, StandardCopyOption.REPLACE_EXISTING);
-        } finally {
-            Files.deleteIfExists(backup);
-        }
-        return rebuildOne(ntx, reader, evaluator, keyExpr);
-    }
-
-    /** Cheap-ish post-insert check: valid, sorted, expected size, new keys present. */
-    private static boolean incrementLooksValid(String path, long expectedCount,
-            List<NtxWriter.Entry> added) throws IOException {
-        List<byte[]> wantKeys = new ArrayList<>();
-        for (NtxWriter.Entry e : added) {
-            wantKeys.add(e.key);
-        }
-        long[] count = {0};
-        byte[][] prev = {null};
-        boolean[] sorted = {true};
-        boolean[] foundAll = {false};
-        java.util.Set<String> present = new java.util.HashSet<>();
-        try (NtxIndex idx = NtxIndex.open(path)) {
-            idx.forEach(e -> {
-                count[0]++;
-                if (prev[0] != null && NtxWriter.compare(prev[0], e.key) > 0) {
-                    sorted[0] = false;
-                    return false;
-                }
-                prev[0] = e.key;
-                present.add(e.recordNumber + ":" + new String(e.key,
-                    java.nio.charset.StandardCharsets.ISO_8859_1));
-                return true;
-            });
-        }
-        if (!sorted[0] || count[0] != expectedCount) {
-            return false;
-        }
-        for (NtxWriter.Entry e : added) {
-            String token = e.recno + ":" + new String(e.key,
-                java.nio.charset.StandardCharsets.ISO_8859_1);
-            if (!present.contains(token)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private static long countAll(NtxIndex idx) throws IOException {
-        long[] n = {0};
-        idx.forEach(e -> { n[0]++; return true; });
-        return n[0];
-    }
-
-    /** Full rebuild of a single index (used as the incremental fallback). */
-    private static boolean rebuildOne(File ntx, DBFReader reader,
-            NtxKeyEvaluator evaluator, String keyExpr) throws IOException {
-        List<NtxWriter.Entry> entries = computeEntries(reader, evaluator, keyExpr);
-        entries.sort((a, b) -> NtxWriter.compare(a.key, b.key));
-        Path original = ntx.toPath();
-        Path temp = original.resolveSibling(ntx.getName() + ".tmp");
-        try {
-            NtxWriter.rebuild(ntx.getPath(), temp.toString(), entries);
-            if (!verify(temp.toString(), entries)) {
-                Files.deleteIfExists(temp);
-                return false;
-            }
-            atomicReplace(temp, original);
-            return true;
-        } catch (IOException | RuntimeException e) {
-            try {
-                Files.deleteIfExists(temp);
-            } catch (IOException ignore) {
-                // best effort
-            }
-            return false;
-        }
-    }
-
-    private static boolean maintainOne(File ntx, DBFReader reader, NtxKeyEvaluator evaluator)
-            throws IOException {
-        String keyExpr;
-        try (NtxIndex idx = NtxIndex.open(ntx.getPath())) {
-            keyExpr = idx.keyExpression();
-            if (!evaluator.canEvaluate(keyExpr, 1)) {
-                return false; // unsupported function or field of another table
-            }
-            if (!sampleConsistent(idx, reader, evaluator, keyExpr)) {
-                return false; // stale or foreign index -> refuse to touch it
-            }
-        }
-
-        // Recompute the full, sorted key set from the current DBF.
-        List<NtxWriter.Entry> entries = computeEntries(reader, evaluator, keyExpr);
-        entries.sort((a, b) -> NtxWriter.compare(a.key, b.key));
-
-        Path original = ntx.toPath();
-        Path temp = original.resolveSibling(ntx.getName() + ".tmp");
-        try {
-            NtxWriter.rebuild(ntx.getPath(), temp.toString(), entries);
-            if (!verify(temp.toString(), entries)) {
-                Files.deleteIfExists(temp);
-                return false;
-            }
-            atomicReplace(temp, original);
-            return true;
-        } catch (IOException | RuntimeException e) {
-            try {
-                Files.deleteIfExists(temp);
-            } catch (IOException ignore) {
-                // best effort
-            }
-            return false;
-        }
-    }
-
-    /** True if the first entries of the index reproduce exactly (index is ours & current). */
-    private static boolean sampleConsistent(NtxIndex idx, DBFReader reader,
-            NtxKeyEvaluator evaluator, String keyExpr) throws IOException {
-        int[] checked = {0};
-        boolean[] ok = {true};
         idx.forEach(e -> {
-            if (checked[0] >= SAMPLE) {
-                return false;
-            }
-            checked[0]++;
-            try {
-                reader.absolute((int) e.recordNumber);
-                byte[] got = evaluator.evaluate(keyExpr,
-                    name -> rawOrTyped(reader, name), e.recordNumber);
-                if (got == null || NtxWriter.compare(got, e.key) != 0) {
-                    ok[0] = false;
-                    return false;
-                }
-            } catch (Exception ex) {
-                ok[0] = false;
-                return false;
+            count[0]++;
+            if (targets.contains(e.recordNumber)) {
+                oldKeys.put(e.recordNumber, e.key);
             }
             return true;
         });
-        return ok[0] && checked[0] > 0;
+        for (long recno : changedRecnos) {
+            byte[] oldKey = oldKeys.get(recno);
+            if (oldKey == null) {
+                c.problem = "record " + recno + " is missing from the index";
+                return c;
+            }
+            byte[] newKey = keyFor(reader, evaluator, keyExpr, recno);
+            if (newKey == null) {
+                c.problem = "key of record " + recno + " could not be computed";
+                return c;
+            }
+            newKey = padTo(newKey, oldKey.length);
+            if (NtxWriter.compare(oldKey, newKey) != 0) {
+                c.removeKeys.add(oldKey);
+                c.removeRecnos.add(recno);
+                c.addKeys.add(newKey);
+                c.addRecnos.add(recno);
+            }
+        }
+        c.expectedCount = count[0];
+        return c;
     }
 
-    private static List<NtxWriter.Entry> computeEntries(DBFReader reader,
-            NtxKeyEvaluator evaluator, String keyExpr) throws IOException {
-        List<NtxWriter.Entry> entries = new ArrayList<>();
-        reader.beforeFirst();
-        try {
-            while (reader.next()) {
-                long recno = reader.getCurrentRecord() + 1;
-                byte[] key = evaluator.evaluate(keyExpr,
-                    name -> rawOrTyped(reader, name), recno);
-                if (key != null) {
-                    entries.add(new NtxWriter.Entry(key, recno));
+    /** Post-change check: sorted, expected size, added keys present, removed keys gone. */
+    private static boolean verify(String path, Change change) throws IOException {
+        long[] count = {0};
+        byte[][] prev = {null};
+        boolean[] sorted = {true};
+        Set<String> present = new HashSet<>();
+        Set<String> watched = new HashSet<>();
+        for (int i = 0; i < change.addKeys.size(); i++) {
+            watched.add(token(change.addRecnos.get(i), change.addKeys.get(i)));
+        }
+        for (int i = 0; i < change.removeKeys.size(); i++) {
+            watched.add(token(change.removeRecnos.get(i), change.removeKeys.get(i)));
+        }
+        try (NtxIndex idx = NtxIndex.open(path)) {
+            idx.forEach(e -> {
+                count[0]++;
+                if (prev[0] != null && NtxWriter.compare(prev[0], e.key) > 0) {
+                    sorted[0] = false;
+                    return false;
+                }
+                prev[0] = e.key;
+                String t = token(e.recordNumber, e.key);
+                if (watched.contains(t)) {
+                    present.add(t);
+                }
+                return true;
+            });
+        }
+        if (!sorted[0] || count[0] != change.expectedCount) {
+            return false;
+        }
+        for (int i = 0; i < change.addKeys.size(); i++) {
+            if (!present.contains(token(change.addRecnos.get(i), change.addKeys.get(i)))) {
+                return false;
+            }
+        }
+        for (int i = 0; i < change.removeKeys.size(); i++) {
+            String t = token(change.removeRecnos.get(i), change.removeKeys.get(i));
+            boolean alsoAdded = false;
+            for (int j = 0; j < change.addKeys.size(); j++) {
+                if (t.equals(token(change.addRecnos.get(j), change.addKeys.get(j)))) {
+                    alsoAdded = true;
+                    break;
                 }
             }
-        } catch (RuntimeException e) {
-            // partial; caller's verify will catch any inconsistency
+            if (!alsoAdded && present.contains(t)) {
+                return false;
+            }
         }
-        return entries;
+        return true;
     }
 
-    /** Re-reads the rebuilt index and confirms it holds exactly the intended keys, in order. */
-    private static boolean verify(String path, List<NtxWriter.Entry> expected) throws IOException {
+    private static String token(long recno, byte[] key) {
+        return recno + ":" + new String(key, StandardCharsets.ISO_8859_1);
+    }
+
+    // ==================== full rebuild (exclusive use only) ====================
+
+    /**
+     * Rebuilds the index in place, but only if it can be opened with no sharing
+     * at all -- i.e. no other program (or connection) has it open, so nobody can
+     * be relying on its pages or be in the middle of updating it. Writes into the
+     * existing file (no rename). Returns false if that isn't possible.
+     */
+    private static boolean rebuildExclusive(File ntx, DbfReader reader, NtxKeyEvaluator evaluator,
+            String keyExpr) {
+        Path original = ntx.toPath();
+        Path temp = original.resolveSibling(ntx.getName() + ".tmp");
+        try (FileChannel exclusive = openUnshared(original)) {
+            if (exclusive == null) {
+                return false;
+            }
+            ByteBuffer hb = ByteBuffer.allocate(NtxIndex.PAGE_SIZE);
+            while (hb.hasRemaining() && exclusive.read(hb, hb.position()) > 0) {
+                // read the whole 1024-byte header
+            }
+            if (hb.hasRemaining()) {
+                return false;
+            }
+            List<NtxWriter.Entry> entries = computeEntries(reader, evaluator, keyExpr);
+            entries.sort((a, b) -> NtxWriter.compare(a.key, b.key));
+            NtxWriter.rebuild(hb.array(), temp.toString(), entries);
+            if (!verifyFull(temp.toString(), entries)) {
+                return false;
+            }
+            byte[] image = Files.readAllBytes(temp);
+            exclusive.truncate(0);
+            ByteBuffer out = ByteBuffer.wrap(image);
+            long pos = 0;
+            while (out.hasRemaining()) {
+                pos += exclusive.write(out, pos);
+            }
+            exclusive.force(true);
+            return true;
+        } catch (IOException | RuntimeException e) {
+            return false;
+        } finally {
+            try {
+                Files.deleteIfExists(temp);
+            } catch (IOException ignore) {
+                // best effort
+            }
+        }
+    }
+
+    /**
+     * Opens {@code path} read-write with NO sharing (Windows
+     * {@code ExtendedOpenOption.NOSHARE_*}); null if another handle is open or
+     * the platform can't express this -- in which case we must not rebuild.
+     */
+    private static FileChannel openUnshared(Path path) {
+        try {
+            Class<?> ext = Class.forName("com.sun.nio.file.ExtendedOpenOption");
+            Set<OpenOption> options = new HashSet<>();
+            options.add(StandardOpenOption.READ);
+            options.add(StandardOpenOption.WRITE);
+            for (Object c : ext.getEnumConstants()) {
+                String n = ((Enum<?>) c).name();
+                if (n.equals("NOSHARE_READ") || n.equals("NOSHARE_WRITE") || n.equals("NOSHARE_DELETE")) {
+                    options.add((OpenOption) c);
+                }
+            }
+            if (options.size() != 5) {
+                return null;
+            }
+            return FileChannel.open(path, options);
+        } catch (ClassNotFoundException | IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** Re-reads a rebuilt index and confirms it holds exactly the intended keys, in order. */
+    private static boolean verifyFull(String path, List<NtxWriter.Entry> expected) throws IOException {
         List<NtxWriter.Entry> got = new ArrayList<>();
         try (NtxIndex idx = NtxIndex.open(path)) {
             idx.forEach(e -> {
@@ -493,20 +495,115 @@ public final class NtxMaintainer {
         return true;
     }
 
-    private static void atomicReplace(Path temp, Path original) throws IOException {
-        try {
-            Files.move(temp, original, StandardCopyOption.ATOMIC_MOVE,
-                StandardCopyOption.REPLACE_EXISTING);
-        } catch (IOException | UnsupportedOperationException e) {
-            // ATOMIC_MOVE not supported across some filesystems; fall back.
-            Files.move(temp, original, StandardCopyOption.REPLACE_EXISTING);
+    // ==================== helpers ====================
+
+    private enum Fit { CURRENT, STALE, FOREIGN }
+
+    /**
+     * Re-computes the keys of the first {@link #SAMPLE} entries from the table:
+     * all match -> the index is this table's and current; most match -> it is
+     * this table's but out of date (some writes bypassed it); few match -> it
+     * belongs to another table that happens to use the same field names.
+     * Records the current statement is changing are excluded -- their data is
+     * already new while their index entries are still old.
+     */
+    private static Fit sampleFit(NtxIndex idx, DbfReader reader, NtxKeyEvaluator evaluator,
+            String keyExpr, Set<Long> beingChanged, java.util.function.LongPredicate recordLocked,
+            java.util.function.LongFunction<byte[]> freshKey) throws IOException {
+        int[] checked = {0};
+        int[] matched = {0};
+        idx.forEach(e -> {
+            if (checked[0] >= SAMPLE) {
+                return false;
+            }
+            if (beingChanged.contains(e.recordNumber)) {
+                return true;
+            }
+            checked[0]++;
+            byte[] got = keyFor(reader, evaluator, keyExpr, e.recordNumber);
+            if (got != null && NtxWriter.compare(padTo(got, e.key.length), e.key) == 0) {
+                matched[0]++;
+                return true;
+            }
+            // Our reader caches pages: re-read the record from disk before judging
+            // (another program may have finished updating it since we cached it).
+            got = freshKey.apply(e.recordNumber);
+            if (got != null && NtxWriter.compare(padTo(got, e.key.length), e.key) == 0) {
+                matched[0]++;
+            } else if (recordLocked != null && recordLocked.test(e.recordNumber)) {
+                checked[0]--; // another program is mid-update on this record: not evidence
+            }
+            return true;
+        });
+        if (matched[0] == checked[0]) {
+            return Fit.CURRENT; // includes an empty index (nothing to contradict)
+        }
+        return matched[0] * 2 >= checked[0] ? Fit.STALE : Fit.FOREIGN;
+    }
+
+    /** Key of {@code recno} computed from a fresh read of the table (no cached pages). */
+    private static byte[] freshKey(File dbf, Charset charset, NtxKeyEvaluator evaluator,
+            String keyExpr, long recno) {
+        try (DbfReader fresh = new DbfReader(dbf.getPath(), charset)) {
+            return keyFor(fresh, evaluator, keyExpr, recno);
+        } catch (IOException | RuntimeException e) {
+            return null;
         }
     }
 
-    /** Char fields must be raw (untrimmed, fixed-width) to reproduce key bytes. */
-    private static Object rawOrTyped(DBFReader reader, String name) {
+    private static byte[] keyFor(DbfReader reader, NtxKeyEvaluator evaluator, String keyExpr,
+            long recno) {
         try {
-            DBFField f = reader.getHeader().getField(name);
+            if (!reader.absolute((int) recno)) {
+                return null;
+            }
+            return evaluator.evaluate(keyExpr, name -> rawOrTyped(reader, name), recno);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static long countAll(NtxIndex idx) throws IOException {
+        long[] n = {0};
+        idx.forEach(e -> {
+            n[0]++;
+            return true;
+        });
+        return n[0];
+    }
+
+    private static List<NtxWriter.Entry> computeEntries(DbfReader reader,
+            NtxKeyEvaluator evaluator, String keyExpr) throws IOException {
+        List<NtxWriter.Entry> entries = new ArrayList<>();
+        reader.beforeFirst();
+        while (reader.next()) {
+            long recno = reader.getCurrentRecord() + 1;
+            byte[] key = evaluator.evaluate(keyExpr, name -> rawOrTyped(reader, name), recno);
+            if (key == null) {
+                throw new IOException("key of record " + recno + " could not be computed");
+            }
+            entries.add(new NtxWriter.Entry(key, recno));
+        }
+        return entries;
+    }
+
+    private static byte[] padTo(byte[] in, int len) {
+        if (in.length == len) {
+            return in;
+        }
+        byte[] k = new byte[len];
+        int n = Math.min(in.length, len);
+        System.arraycopy(in, 0, k, 0, n);
+        for (int i = n; i < len; i++) {
+            k[i] = ' ';
+        }
+        return k;
+    }
+
+    /** Char fields must be raw (untrimmed, fixed-width) to reproduce key bytes. */
+    private static Object rawOrTyped(DbfReader reader, String name) {
+        try {
+            DbfField f = reader.getHeader().getField(name);
             if (f != null && Character.toUpperCase(f.getType()) == 'C') {
                 return reader.getRawString(name);
             }
@@ -523,10 +620,5 @@ public final class NtxMaintainer {
         }
         dbf = new File(folder, table + ".dbf");
         return dbf.exists() ? dbf : null;
-    }
-
-    /** Convenience overload defaulting to ISO-8859-1 (xBase code page). */
-    public static List<String> rebuildAll(String folder, String table) {
-        return rebuildAll(folder, table, StandardCharsets.ISO_8859_1);
     }
 }

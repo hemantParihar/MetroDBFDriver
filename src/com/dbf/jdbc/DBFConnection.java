@@ -7,8 +7,10 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.Executor;
 
+import com.dbf.jdbc.lock.LockScheme;
+import com.dbf.jdbc.lock.LockTimeoutException;
+import com.dbf.jdbc.lock.WriteLock;
 import com.dbf.jdbc.tx.Transaction;
-import com.dbf.jdbc.tx.WriteLock;
 
 /**
  * JDBC connection to a folder of DBF tables.
@@ -19,10 +21,13 @@ import com.dbf.jdbc.tx.WriteLock;
  * {@code clientInfo} uses a synchronized {@link Properties}. Each
  * {@link #createStatement()} / {@link #prepareStatement(String)} returns an
  * independent statement that opens its own file handles, so concurrent
- * <em>reads</em> across statements are fully parallel. Concurrent
- * <em>writes</em> to the <em>same table</em> should still be serialized by the
- * caller (DBF/NTX files have no record locking); writes to different tables are
- * independent.
+ * <em>reads</em> across statements are fully parallel. Writes take
+ * Clipper-compatible locks on the {@code .dbf} (see {@link LockScheme}):
+ * INSERT takes the append lock, UPDATE/DELETE lock only the records they change,
+ * so writers on different records (in this JVM, other processes, or a running
+ * Clipper application) proceed concurrently. A lock that cannot be obtained
+ * within {@link #getLockTimeout()} fails the statement with
+ * {@link SQLTimeoutException} (SQLState {@code HYT00}).
  */
 public class DBFConnection implements Connection {
     private final String path;
@@ -37,10 +42,20 @@ public class DBFConnection implements Connection {
     // How table write locks are taken. Default CLIPPER: an OS byte-range lock on
     // the .dbf at the offsets Clipper's DBFNTX RDD uses, so writes coordinate
     // with a running Clipper application (e.g. METRO) on the same files.
-    private volatile com.dbf.jdbc.tx.LockScheme lockScheme = com.dbf.jdbc.tx.LockScheme.CLIPPER;
+    private volatile LockScheme lockScheme = LockScheme.CLIPPER;
+    // Max wait for a table/record lock held by another program or connection
+    // before the statement fails with SQLTimeoutException (HYT00). Negative =
+    // wait forever (the pre-2026-10 behaviour), 0 = fail immediately.
+    public static final long DEFAULT_LOCK_TIMEOUT_MS = 10_000;
+    private volatile long lockTimeoutMs = DEFAULT_LOCK_TIMEOUT_MS;
+    // Open statements, so close() can release their file handles (a leaked
+    // handle on Windows blocks a Clipper PACK/REINDEX that needs exclusive use).
+    // Weak keys: a statement the application dropped can still be collected.
+    private final java.util.Set<Statement> openStatements =
+        java.util.Collections.newSetFromMap(new java.util.WeakHashMap<Statement, Boolean>());
     private volatile boolean closed = false;
     private volatile boolean autoCommit = true;
-    private volatile int transactionIsolation = TRANSACTION_NONE;
+    private volatile int transactionIsolation = TRANSACTION_READ_UNCOMMITTED;
     private final Object warningLock = new Object();
     private SQLWarning warnings = null;
     // Properties is Hashtable-backed, so individual reads/writes are synchronized.
@@ -78,12 +93,33 @@ public class DBFConnection implements Connection {
         this.indexWrite = indexWrite;
     }
 
-    public com.dbf.jdbc.tx.LockScheme getLockScheme() {
+    public LockScheme getLockScheme() {
         return lockScheme;
     }
 
-    public void setLockScheme(com.dbf.jdbc.tx.LockScheme lockScheme) {
+    public void setLockScheme(LockScheme lockScheme) {
         this.lockScheme = lockScheme;
+    }
+
+    /** Max wait in ms for a conflicting lock (negative = forever, 0 = no wait). */
+    public long getLockTimeout() {
+        return lockTimeoutMs;
+    }
+
+    public void setLockTimeout(long lockTimeoutMs) {
+        this.lockTimeoutMs = lockTimeoutMs;
+    }
+
+    void registerStatement(Statement statement) {
+        synchronized (openStatements) {
+            openStatements.add(statement);
+        }
+    }
+
+    void unregisterStatement(Statement statement) {
+        synchronized (openStatements) {
+            openStatements.remove(statement);
+        }
     }
     
     @Override
@@ -116,7 +152,7 @@ public class DBFConnection implements Connection {
         if (autoCommit && !this.autoCommit) {
             synchronized (txnLock) {
                 if (currentTxn != null) {
-                    currentTxn.commit();
+                    commitTransaction();
                     currentTxn = null;
                 }
             }
@@ -138,7 +174,7 @@ public class DBFConnection implements Connection {
         }
         synchronized (txnLock) {
             if (currentTxn != null) {
-                currentTxn.commit();
+                commitTransaction();
                 currentTxn = null;
             }
         }
@@ -167,38 +203,95 @@ public class DBFConnection implements Connection {
                 currentTxn = null;
             }
         }
-        closed = true;
-    }
-
-    // ==================== write coordination (locking + transactions) ====================
-
-    /**
-     * Acquires the write lock for a table before a DML write. In autoCommit mode
-     * an exclusive {@link WriteLock} is returned and must be released via
-     * {@link #endWrite}. Inside a manual transaction the lock is taken once and
-     * held by the transaction until commit/rollback, and null is returned.
-     */
-    public WriteLock beginWrite(String tableName) throws SQLException {
-        checkClosed();
-        String table = normalizeTableName(tableName);
-        if (autoCommit) {
+        // Close every statement still open (and with it its result set and file
+        // handles), as the JDBC spec requires.
+        Statement[] open;
+        synchronized (openStatements) {
+            open = openStatements.toArray(new Statement[0]);
+            openStatements.clear();
+        }
+        SQLException first = null;
+        for (Statement s : open) {
             try {
-                return lockScheme.acquire(path + "/" + table + ".dbf");
-            } catch (IOException e) {
-                throw new SQLException("Could not lock table " + table + ": " + e.getMessage(), e);
+                s.close();
+            } catch (SQLException e) {
+                if (first == null) {
+                    first = e;
+                }
             }
         }
+        closed = true;
+        if (first != null) {
+            throw first;
+        }
+    }
+
+    /**
+     * Acquires the lock for appending {@code rows} records the way Clipper's
+     * APPEND does: the header (append) lock plus the new record slots. Programs
+     * editing existing records are not blocked. In auto-commit mode the returned lock must be closed by the caller after the write;
+     * inside a transaction the table joins the transaction and stays locked until
+     * commit or rollback.
+     */
+    public WriteLock beginAppend(String tableName, int rows) throws SQLException {
+        String table = normalizeTableName(tableName);
+        if (autoCommit) {
+            checkClosed();
+            try {
+                return lockScheme.lockAppend(tableFile(table), rows, lockTimeoutMs);
+            } catch (IOException e) {
+                throw lockError(table, e);
+            }
+        }
+        return beginTransactionTable(table);
+    }
+
+    /**
+     * Acquires record locks (Clipper RLOCK) on exactly the given 1-based record
+     * numbers, so other programs can keep editing every other record. The
+     * caller must re-read each record after locking (it may have changed since
+     * it was selected). In auto-commit mode the returned lock must be closed by the caller after the write;
+     * inside a transaction the table joins the transaction and stays locked until
+     * commit or rollback.
+     */
+    public WriteLock beginRecordWrite(String tableName, int[] recnos) throws SQLException {
+        String table = normalizeTableName(tableName);
+        if (autoCommit) {
+            checkClosed();
+            try {
+                return lockScheme.lockRecords(tableFile(table), recnos, lockTimeoutMs);
+            } catch (IOException e) {
+                throw lockError(table, e);
+            }
+        }
+        return beginTransactionTable(table);
+    }
+
+    private WriteLock beginTransactionTable(String table) throws SQLException {
+        checkClosed();
         synchronized (txnLock) {
             if (currentTxn == null) {
-                currentTxn = new Transaction(path, resolveCharset(), indexWrite, lockScheme);
+                currentTxn = new Transaction(path, resolveCharset(), indexWrite, lockScheme,
+                    lockTimeoutMs);
             }
             try {
                 currentTxn.beginTable(table);
             } catch (IOException e) {
-                throw new SQLException("Could not begin table " + table + ": " + e.getMessage(), e);
+                throw lockError(table, e);
             }
         }
         return null;
+    }
+
+    private String tableFile(String table) {
+        return path + "/" + table + ".dbf";
+    }
+
+    private static SQLException lockError(String table, IOException e) {
+        if (e instanceof LockTimeoutException) {
+            return new SQLTimeoutException(e.getMessage(), "HYT00", e);
+        }
+        return new SQLException("Could not lock table " + table + ": " + e.getMessage(), e);
     }
 
     /**
@@ -209,7 +302,7 @@ public class DBFConnection implements Connection {
      * extension. Without this, e.g. {@code `MASTER`} produced a stray
      * {@code `MASTER`.dbf.lck} that did not guard the real {@code MASTER.dbf}.
      */
-    static String normalizeTableName(String tableName) {
+    public static String normalizeTableName(String tableName) {
         if (tableName == null) {
             return null;
         }
@@ -299,8 +392,10 @@ public class DBFConnection implements Connection {
     @Override
     public void setTransactionIsolation(int level) throws SQLException {
         checkClosed();
-        if (level != TRANSACTION_NONE) {
-            throw new SQLException("DBF only supports TRANSACTION_NONE");
+        // Writes reach the file at once (undo-logged for rollback), so other connections
+        // can see uncommitted data: READ_UNCOMMITTED is the only real isolation level.
+        if (level != TRANSACTION_NONE && level != TRANSACTION_READ_UNCOMMITTED) {
+            throw new SQLException("DBF supports only TRANSACTION_READ_UNCOMMITTED (or TRANSACTION_NONE)");
         }
         this.transactionIsolation = level;
     }
@@ -328,6 +423,13 @@ public class DBFConnection implements Connection {
     }
 
     /** Appends a warning to the chain (thread-safe). */
+    /** Commits the open transaction (caller holds txnLock); index problems become warnings. */
+    private void commitTransaction() {
+        for (String problem : currentTxn.commit()) {
+            addWarning(new SQLWarning("Index not updated at commit: " + problem, "01000"));
+        }
+    }
+
     void addWarning(SQLWarning warning) {
         if (warning == null) {
             return;
