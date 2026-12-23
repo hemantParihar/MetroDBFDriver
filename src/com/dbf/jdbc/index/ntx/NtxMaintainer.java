@@ -144,7 +144,7 @@ public final class NtxMaintainer {
         if (dbf == null) {
             return report;
         }
-        File[] ntxFiles = new File(folder).listFiles((d, n) -> n.toLowerCase().endsWith(".ntx"));
+        File[] ntxFiles = new File(folder).listFiles((d, n) -> n.toLowerCase(java.util.Locale.ROOT).endsWith(".ntx"));
         if (ntxFiles == null || ntxFiles.length == 0) {
             return report;
         }

@@ -55,7 +55,7 @@ public final class Transaction {
      * Idempotent: a no-op if already begun. Must be called before any write.
      */
     public void beginTable(String tableName) throws IOException {
-        String key = tableName.toUpperCase();
+        String key = tableName.toUpperCase(java.util.Locale.ROOT);
         if (tables.containsKey(key)) {
             return;
         }
@@ -71,9 +71,14 @@ public final class Transaction {
         }
     }
 
+    /** True if this transaction has locked (and possibly changed) the table. */
+    public boolean hasTable(String tableName) {
+        return tables.containsKey(tableName.toUpperCase(java.util.Locale.ROOT));
+    }
+
     /** Saves a record's original bytes before an UPDATE/DELETE overwrites it. */
     public void captureOriginal(String tableName, int recno, byte[] originalBytes) {
-        TableTxn t = tables.get(tableName.toUpperCase());
+        TableTxn t = tables.get(tableName.toUpperCase(java.util.Locale.ROOT));
         if (t == null) {
             return;
         }
@@ -93,6 +98,13 @@ public final class Transaction {
     public java.util.List<String> commit() {
         java.util.List<String> problems = new java.util.ArrayList<>();
         try {
+            for (TableTxn t : tables.values()) {
+                try {
+                    sync(t.path);
+                } catch (IOException e) {
+                    problems.add(t.name + ": data written but not confirmed on disk (" + e.getMessage() + ")");
+                }
+            }
             if (maintainIndexes) {
                 for (TableTxn t : tables.values()) {
                     try {
@@ -125,19 +137,43 @@ public final class Transaction {
         return problems;
     }
 
-    /** Undoes every change, then releases locks. */
-    public void rollback() {
+    /**
+     * Undoes every change, then releases locks. Every table is attempted even if one fails.
+     *
+     * @throws IOException if a table could not be restored; its data may be partly changed
+     */
+    public void rollback() throws IOException {
+        IOException failure = null;
         try {
             for (TableTxn t : tables.values()) {
                 try {
                     t.undo();
                 } catch (IOException e) {
-                    // Continue undoing other tables; a failure here is already
-                    // a serious condition but we must still release locks.
+                    if (failure == null) {
+                        failure = new IOException("Rollback of table " + t.name + " failed: "
+                            + e.getMessage(), e);
+                    } else {
+                        failure.addSuppressed(e);
+                    }
                 }
             }
         } finally {
             releaseAll();
+        }
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
+    /** Forces a table's data (and memo) to the disk, so a committed change survives a power cut. */
+    private static void sync(String dbfPath) throws IOException {
+        String base = dbfPath.substring(0, dbfPath.length() - 4);
+        for (String path : new String[] { base + ".dbt", base + ".fpt", dbfPath }) {
+            if (new java.io.File(path).isFile()) {
+                try (RandomAccessFile raf = new RandomAccessFile(path, "rw")) {
+                    raf.getFD().sync();
+                }
+            }
         }
     }
 
@@ -200,11 +236,6 @@ public final class Transaction {
 
         private static int u16(byte[] b, int o) {
             return (b[o] & 0xFF) | ((b[o + 1] & 0xFF) << 8);
-        }
-
-        private static long u32(byte[] b, int o) {
-            return (b[o] & 0xFFL) | ((b[o + 1] & 0xFFL) << 8)
-                | ((b[o + 2] & 0xFFL) << 16) | ((b[o + 3] & 0xFFL) << 24);
         }
     }
 }

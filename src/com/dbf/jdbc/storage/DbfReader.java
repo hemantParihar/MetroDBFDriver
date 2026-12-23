@@ -23,6 +23,8 @@ public class DbfReader implements Closeable {
     
     private Object[] currentRowCache;
     private boolean closed = false;
+    private boolean matchJet = false;
+    private ScanGuard guard;
     
     public DbfReader(String filePath, Charset charset) throws IOException {
         this.charset = charset;
@@ -68,11 +70,26 @@ public class DbfReader implements Closeable {
         }
     }
     
+    /** {@code matchJet=true}: CHAR values without trailing pad spaces, empty memo = NULL. */
+    public void setMatchJet(boolean matchJet) {
+        this.matchJet = matchJet;
+        fieldDecoder.setTrimTrailingSpaces(matchJet);
+        currentRowCache = null;
+    }
+
+    /** Checked for every record read, so the owning statement can stop the scan. */
+    public void setGuard(ScanGuard guard) {
+        this.guard = guard;
+    }
+
     public DbfHeader getHeader() {
         return header;
     }
     
     public boolean next() throws IOException {
+        if (guard != null) {
+            guard.check();
+        }
         boolean hasNext = recordReader.next();
         if (hasNext) {
             currentRowCache = null;
@@ -89,6 +106,9 @@ public class DbfReader implements Closeable {
     }
     
     public boolean absolute(int recordNumber) throws IOException {
+        if (guard != null) {
+            guard.check();
+        }
         boolean success = recordReader.absolute(recordNumber);
         if (success) {
             currentRowCache = null;
@@ -183,8 +203,7 @@ public class DbfReader implements Closeable {
             
             if (field.getType() == 'M' && memoResolver != null && memoResolver.isAvailable()) {
                 int blockNumber = fieldDecoder.getMemoBlockNumber(recordData, field);
-                String memo = memoResolver.resolveMemo(blockNumber);
-                currentRowCache[i] = memo;
+                currentRowCache[i] = memoValue(blockNumber);
             } else if (isBinaryType(field.getType())) {
                 byte[] fieldData = extractFieldData(recordData, field);
                 currentRowCache[i] = binaryDeserializer.deserialize(fieldData, field);
@@ -230,7 +249,7 @@ public class DbfReader implements Closeable {
             DbfField field = fields.get(i);
             if (field.getType() == 'M' && memoResolver != null && memoResolver.isAvailable()) {
                 int blockNumber = fieldDecoder.getMemoBlockNumber(recordData, field);
-                row[i] = memoResolver.resolveMemo(blockNumber);
+                row[i] = memoValue(blockNumber);
             } else if (isBinaryType(field.getType())) {
                 row[i] = binaryDeserializer.deserialize(extractFieldData(recordData, field), field);
             } else {
@@ -238,6 +257,12 @@ public class DbfReader implements Closeable {
             }
         }
         return row;
+    }
+
+    /** The memo text; with {@code matchJet} an empty memo is NULL, as in Jet. */
+    private String memoValue(int blockNumber) throws IOException, SQLException {
+        String memo = memoResolver.resolveMemo(blockNumber);
+        return matchJet && memo != null && memo.isEmpty() ? null : memo;
     }
 
     private byte[] extractFieldData(byte[] recordData, DbfField field) {
@@ -256,9 +281,12 @@ public class DbfReader implements Closeable {
     public void close() throws IOException {
         if (!closed) {
             closed = true;
-            recordReader.close();
-            if (memoResolver != null) {
-                memoResolver.close();
+            try {
+                recordReader.close();
+            } finally {
+                if (memoResolver != null) {
+                    memoResolver.close();
+                }
             }
         }
     }

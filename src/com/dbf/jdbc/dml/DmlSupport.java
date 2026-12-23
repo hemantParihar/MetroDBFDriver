@@ -15,6 +15,7 @@ import com.dbf.jdbc.lock.RegionLock;
 import com.dbf.jdbc.sql.ast.ExpressionNode;
 import com.dbf.jdbc.sql.parser.Parser;
 import com.dbf.jdbc.storage.DbfField;
+import com.dbf.jdbc.storage.DbfWriter;
 
 import static com.dbf.jdbc.engine.QueryAnalysis.*;
 import static com.dbf.jdbc.sql.SqlLiterals.*;
@@ -53,6 +54,13 @@ public abstract class DmlSupport extends StatementComponent {
         }
     }
 
+    /** One warning (SQLState 01004) per column in which text was cut or could not be encoded. */
+    protected void reportLossyValues(DbfWriter writer) {
+        for (String problem : writer.getLossyColumns()) {
+            addWarning(new SQLWarning(problem, "01004"));
+        }
+    }
+
     /** Probe for records another program holds locked (null for the sidecar scheme). */
     protected RegionLock.RecordProbe recordProbe(String tableName) {
         return connection.getLockScheme().recordProbe(
@@ -88,13 +96,17 @@ public abstract class DmlSupport extends StatementComponent {
     }
 
     /** Parses a DML WHERE clause into an expression, or null when there is none. */
-    protected static ExpressionNode parseDmlWhere(String whereClause)
+    protected ExpressionNode parseDmlWhere(String whereClause)
             throws SQLException {
-        if (whereClause == null || whereClause.trim().isEmpty()) {
+        if (whereClause == null) {
             return null;
         }
+        if (whereClause.trim().isEmpty()) {
+            // never treat "WHERE <nothing>" as "every row"
+            throw new SQLException("WHERE has no condition", "42000");
+        }
         try {
-            return new Parser(new StringReader(whereClause)).parseExpression();
+            return new Parser(new StringReader(whereClause), connection.isMatchJet()).parseCompleteExpression();
         } catch (IOException | Parser.ParseException e) {
             throw new SQLException("Invalid WHERE clause: " + e.getMessage(), "42000", e);
         }
@@ -104,11 +116,11 @@ public abstract class DmlSupport extends StatementComponent {
      * Decode mask for a DML scan: only the fields the given expressions
      * reference (by name, qualifier ignored), so e.g. an UPDATE of SALES does
      * not decode 100 columns -- or resolve every row's memo -- just to test
-     * {@code V_NO=1129}. Returns null (decode everything) if any reference does
-     * not resolve to a field, leaving error reporting to the evaluator.
+     * {@code V_NO=1129}. A name that is not a column of the table is an error: treating
+     * it as NULL let a misspelt {@code WHERE ISNULL(NMAE)} match every row.
      */
     protected static boolean[] dmlDecodeMask(List<DbfField> fields,
-            ExpressionNode... exprs) {
+            ExpressionNode... exprs) throws SQLException {
         boolean[] needed = new boolean[fields.size()];
         List<ExpressionNode> refs = new ArrayList<>();
         for (ExpressionNode e : exprs) {
@@ -117,7 +129,7 @@ public abstract class DmlSupport extends StatementComponent {
         for (ExpressionNode ref : refs) {
             int idx = findFieldIndex(fields, ref.getColumnName());
             if (idx < 0) {
-                return null;
+                throw new SQLException("Unknown column: " + ref.getColumnName(), "42S22");
             }
             needed[idx] = true;
         }

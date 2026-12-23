@@ -86,7 +86,7 @@ public class UpdateJoinExecutor extends DmlSupport {
             String joinAlias = oth[1] != null ? oth[1] : joinTable;
 
             ExpressionNode onExpr =
-                new Parser(new StringReader(onCond)).parseExpression();
+                new Parser(new StringReader(onCond)).parseCompleteExpression();
             List<ExpressionNode> eqs = new ArrayList<>();
             collectAndConjuncts(onExpr, eqs);
             if (eqs.isEmpty()) {
@@ -99,7 +99,7 @@ public class UpdateJoinExecutor extends DmlSupport {
             // 1. Read the join table fully into memory.
             List<DbfField> joinFields;
             List<Object[]> joinRows = new ArrayList<>();
-            try (DbfReader jr = new DbfReader(joinPath, getCharset())) {
+            try (DbfReader jr = openReader(joinPath)) {
                 joinFields = jr.getHeader().getFields();
                 jr.beforeFirst();
                 while (jr.next()) {
@@ -111,7 +111,7 @@ public class UpdateJoinExecutor extends DmlSupport {
             int affected = 0;
             List<Long> changedRecnos = new ArrayList<>();
             {
-                try (DbfReader reader = new DbfReader(targetPath, getCharset())) {
+                try (DbfReader reader = openReader(targetPath)) {
 
                     List<DbfField> targetFields = reader.getHeader().getFields();
 
@@ -162,7 +162,7 @@ public class UpdateJoinExecutor extends DmlSupport {
                         new RowExpressionEvaluator(combinedNames);
 
                     // Parse SET: LHS -> target column (alias stripped), RHS -> expression.
-                    List<String> assignments = splitCsvRespectingQuotes(setClause);
+                    List<String> assignments = splitTopLevel(setClause);
                     int[] setIdx = new int[assignments.size()];
                     ExpressionNode[] setExprs =
                         new ExpressionNode[assignments.size()];
@@ -172,11 +172,12 @@ public class UpdateJoinExecutor extends DmlSupport {
                         String col = stripAliasPrefix(assignments.get(a).substring(0, eq), targetAlias, targetTable);
                         setIdx[a] = findFieldIndex(targetFields, col);
                         if (setIdx[a] < 0) throw new SQLException("Unknown column in SET: " + col);
-                        setExprs[a] = UpdateExecutor.parseSetExpression(assignments.get(a).substring(eq + 1).trim());
+                        setExprs[a] = UpdateExecutor.parseSetExpression(
+                            assignments.get(a).substring(eq + 1).trim(), connection.isMatchJet());
                     }
 
                     ExpressionNode whereExpr = whereClause == null ? null
-                        : new Parser(new StringReader(whereClause)).parseExpression();
+                        : new Parser(new StringReader(whereClause), connection.isMatchJet()).parseCompleteExpression();
 
                     int tcount = targetFields.size();
 
@@ -202,6 +203,20 @@ public class UpdateJoinExecutor extends DmlSupport {
                         connection.beginRecordWrite(targetTable, toIntArray(candidates));
                     try {
                         try (DbfWriter writer = new DbfWriter(targetPath, getCharset())) {
+                            // All or nothing: see UpdateExecutor
+                            for (int recno : candidates) {
+                                byte[] original = writer.readRecord(recno);
+                                if (original == null || original[0] == DbfFormat.RECORD_DELETED) {
+                                    continue;
+                                }
+                                Object[] combined = joinCombined(reader.decodeRecord(original, null),
+                                    tgtKeyIdx, joinByKey, joinFields.size());
+                                if (combined == null) continue;
+                                if (whereExpr != null && !eval.matches(whereExpr, combined, recno)) continue;
+                                for (int s = 0; s < setIdx.length; s++) {
+                                    writer.checkValue(setIdx[s], eval.evaluate(setExprs[s], combined));
+                                }
+                            }
                             for (int recno : candidates) {
                                 byte[] original = writer.readRecord(recno);
                                 if (original == null || original[0] == DbfFormat.RECORD_DELETED) {
@@ -219,11 +234,12 @@ public class UpdateJoinExecutor extends DmlSupport {
                                 byte[] updated = writer.encodeFields(original, setIdx, newVals);
                                 affected++;
                                 if (!java.util.Arrays.equals(updated, original)) {
+                                    connection.captureOriginal(targetTable, recno, original);
                                     writer.writeRecord(recno, updated);
                                     changedRecnos.add((long) recno);
-                                    connection.captureOriginal(targetTable, recno, original);
                                 }
                             }
+                            reportLossyValues(writer);
                         }
                         maintainIndexesAfterUpdate(targetTable, changedRecnos);
                         return affected;

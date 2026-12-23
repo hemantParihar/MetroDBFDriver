@@ -4,7 +4,11 @@ import java.io.IOException;
 import java.sql.SQLDataException;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.sql.SQLTimeoutException;
 
+import com.dbf.jdbc.sql.parser.Lexer;
+import com.dbf.jdbc.sql.parser.ParameterBinding;
+import com.dbf.jdbc.lock.LockTimeoutException;
 import com.dbf.jdbc.storage.DbfValidationException;
 
 /**
@@ -39,7 +43,7 @@ public class SQLExceptionFactory {
     public static SQLException resultSetClosed() {
         return new SQLException(
             "ResultSet is closed",
-            SQL_STATE_SYSTEM_ERROR,
+            "24000",
             ERROR_GENERAL
         );
     }
@@ -79,6 +83,10 @@ public class SQLExceptionFactory {
     }
     
     public static SQLException ioError(String message, IOException cause) {
+        SQLException special = interruption(cause);
+        if (special != null) {
+            return special;
+        }
         return new SQLException(
             "I/O error: " + message,
             SQL_STATE_IO_ERROR,
@@ -134,6 +142,10 @@ public class SQLExceptionFactory {
      * failures become SQLDataExceptions with their proper SQLState.
      */
     public static SQLException writeError(String operation, IOException e) {
+        SQLException special = interruption(e);
+        if (special != null) {
+            return special;
+        }
         if (e instanceof DbfValidationException) {
             String state = ((DbfValidationException) e).getSqlState();
             // Class 22 is a data exception; other classes (42xxx syntax,
@@ -145,6 +157,43 @@ public class SQLExceptionFactory {
             return new SQLException(e.getMessage(), state,
                 ERROR_GENERAL, e);
         }
-        return new SQLException(operation + " failed: " + e.getMessage(), e);
+        if (e instanceof java.io.FileNotFoundException) {
+            return new SQLException(operation + " failed: " + e.getMessage(), "42S02", e);
+        }
+        return new SQLException(operation + " failed: " + e.getMessage(), SQL_STATE_IO_ERROR, ERROR_IO, e);
+    }
+
+    /** Syntax errors, lock timeout, query timeout and cancel have their own exception type and SQLState; else null. */
+    private static SQLException interruption(IOException e) {
+        if (e instanceof Lexer.SqlSyntaxException) {
+            return new SQLException("SQL parse error: " + e.getMessage(), "42000", ERROR_GENERAL, e);
+        }
+        if (e instanceof LockTimeoutException) {
+            return new SQLTimeoutException(e.getMessage(), "HYT00", ERROR_LOCK_TIMEOUT, e);
+        }
+        if (e instanceof StatementInterruptedException) {
+            return ((StatementInterruptedException) e).isTimeout()
+                ? new SQLTimeoutException(e.getMessage(), "HYT00", ERROR_GENERAL, e)
+                : new SQLException(e.getMessage(), "HY008", ERROR_GENERAL, e);
+        }
+        return null;
+    }
+
+    /** An unexpected failure inside the driver, reported as JDBC requires. */
+    public static SQLException internal(Throwable e) {
+        if (e instanceof SQLException) {
+            return (SQLException) e;
+        }
+        if (e instanceof StackOverflowError) {
+            return new SQLException("Statement is too complex (nested too deeply)", "54001", ERROR_GENERAL, e);
+        }
+        if (e instanceof ParameterBinding.UnboundParameterException) {
+            return new SQLException(e.getMessage(), "07001", ERROR_GENERAL);
+        }
+        if (e.getCause() instanceof SQLException) {
+            return (SQLException) e.getCause();
+        }
+        return new SQLException(e.getMessage() == null ? e.toString() : e.getMessage(),
+            SQL_STATE_GENERAL, ERROR_GENERAL, e);
     }
 }

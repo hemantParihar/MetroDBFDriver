@@ -5,9 +5,11 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 
+import com.dbf.jdbc.DBFConnection;
 import com.dbf.jdbc.StatementComponent;
 import com.dbf.jdbc.StatementContext;
 import com.dbf.jdbc.error.SQLExceptionFactory;
+import com.dbf.jdbc.lock.WriteLock;
 import com.dbf.jdbc.storage.DbfField;
 import com.dbf.jdbc.storage.DbfReader;
 import com.dbf.jdbc.storage.DbfVersion;
@@ -34,8 +36,9 @@ public class DdlExecutor extends StatementComponent {
      * MEMO column is declared.
      */
     public int executeCreateTable(String sql) throws SQLException {
-        String upper = sql.toUpperCase();
-        int tablePos = upper.indexOf("TABLE");
+        connection.beginDdl();
+        sql = stripSemicolon(sql);
+        int tablePos = findTopLevelKeyword(sql, 0, "TABLE");
         if (tablePos < 0) {
             throw new SQLException("Only CREATE TABLE is supported: " + sql);
         }
@@ -46,13 +49,14 @@ public class DdlExecutor extends StatementComponent {
 
         String tableName = sql.substring(tablePos + 5, parenPos).trim();
         boolean ifNotExists = false;
-        if (tableName.toUpperCase().startsWith("IF NOT EXISTS")) {
+        if (tableName.toUpperCase(java.util.Locale.ROOT).startsWith("IF NOT EXISTS")) {
             ifNotExists = true;
             tableName = tableName.substring("IF NOT EXISTS".length()).trim();
         }
         if (tableName.isEmpty()) {
-            throw new SQLException("Missing table name in CREATE TABLE");
+            throw new SQLException("Missing table name in CREATE TABLE", "42000");
         }
+        tableName = DBFConnection.normalizeTableName(tableName);
 
         String filePath = connection.getPath() + "/" + tableName + ".dbf";
         if (new java.io.File(filePath).exists()) {
@@ -117,7 +121,7 @@ public class DdlExecutor extends StatementComponent {
         char dbfType;
         int length;
         int decimals = 0;
-        switch (typeName.toUpperCase()) {
+        switch (typeName.toUpperCase(java.util.Locale.ROOT)) {
             case "CHAR":
             case "CHARACTER":
             case "VARCHAR":
@@ -195,7 +199,7 @@ public class DdlExecutor extends StatementComponent {
         }
 
         DbfField field = new DbfField();
-        field.setName(name.toUpperCase());
+        field.setName(name.toUpperCase(java.util.Locale.ROOT));
         field.setType(dbfType);
         field.setLength(length);
         field.setDecimalCount(decimals);
@@ -226,12 +230,12 @@ public class DdlExecutor extends StatementComponent {
      * Renames touch only the header / file names.
      */
     public int executeAlterTable(String sql) throws SQLException {
+        connection.beginDdl();
         String trimmed = sql.trim();
         if (trimmed.endsWith(";")) {
             trimmed = trimmed.substring(0, trimmed.length() - 1).trim();
         }
-        String upper = trimmed.toUpperCase();
-        int tablePos = upper.indexOf("TABLE");
+        int tablePos = findTopLevelKeyword(trimmed, 0, "TABLE");
         if (tablePos < 0) {
             throw new SQLException("Only ALTER TABLE is supported: " + sql);
         }
@@ -241,13 +245,13 @@ public class DdlExecutor extends StatementComponent {
         if (space < 0) {
             throw new SQLException("Missing action in ALTER TABLE: " + sql);
         }
-        String tableName = rest.substring(0, space);
+        String tableName = DBFConnection.normalizeTableName(rest.substring(0, space));
         String action = rest.substring(space).trim();
-        String actionUpper = action.toUpperCase();
+        String actionUpper = action.toUpperCase(java.util.Locale.ROOT);
 
         if (actionUpper.startsWith("ADD")) {
             String def = action.substring(3).trim();
-            if (def.toUpperCase().startsWith("COLUMN")) {
+            if (def.toUpperCase(java.util.Locale.ROOT).startsWith("COLUMN")) {
                 def = def.substring(6).trim();
             }
             return alterAddColumn(tableName, parseColumnDefinition(def));
@@ -264,11 +268,11 @@ public class DdlExecutor extends StatementComponent {
             if (newName.isEmpty()) {
                 throw new SQLException("Missing new table name in ALTER TABLE RENAME TO");
             }
-            return alterRenameTable(tableName, newName);
+            return alterRenameTable(tableName, DBFConnection.normalizeTableName(newName));
         }
         if (actionUpper.startsWith("DROP")) {
             String col = action.substring(4).trim();
-            if (col.toUpperCase().startsWith("COLUMN")) {
+            if (col.toUpperCase(java.util.Locale.ROOT).startsWith("COLUMN")) {
                 col = col.substring(6).trim();
             }
             if (col.isEmpty()) {
@@ -336,6 +340,7 @@ public class DdlExecutor extends StatementComponent {
             throws SQLException {
         validateColumnName(newName);
         String filePath = connection.getPath() + "/" + tableName + ".dbf";
+        WriteLock lock = connection.lockForDdl(tableName);
         try (DbfWriter writer = new DbfWriter(filePath, getCharset())) {
             List<DbfField> fields = writer.getHeader().getFields();
             DbfField target = null;
@@ -350,10 +355,12 @@ public class DdlExecutor extends StatementComponent {
             if (target == null) {
                 throw new SQLException("Column not found: " + oldName);
             }
-            target.setName(newName.toUpperCase());
+            target.setName(newName.toUpperCase(java.util.Locale.ROOT));
             writer.flushHeader();
         } catch (IOException e) {
             throw new SQLException("Rename column failed: " + e.getMessage(), e);
+        } finally {
+            connection.endWrite(lock);
         }
         return 0;
     }
@@ -368,13 +375,18 @@ public class DdlExecutor extends StatementComponent {
         if (target.exists()) {
             throw new SQLException("Table already exists: " + newName);
         }
+        // fails if another program holds a record or table lock
+        connection.endWrite(connection.lockForDdl(tableName));
         if (!source.renameTo(target)) {
             throw new SQLException("Could not rename table file: " + source);
         }
         for (String ext : new String[] { ".dbt", ".fpt", ".ndx", ".mdx" }) {
             java.io.File companion = new java.io.File(basePath + tableName + ext);
-            if (companion.exists()) {
-                companion.renameTo(new java.io.File(basePath + newName + ext));
+            if (companion.exists()
+                    && !companion.renameTo(new java.io.File(basePath + newName + ext))
+                    && (ext.equals(".dbt") || ext.equals(".fpt"))) {
+                target.renameTo(source); // keep the table together with its memo file
+                throw new SQLException("Could not rename memo file: " + companion);
             }
         }
         return 0;
@@ -416,6 +428,9 @@ public class DdlExecutor extends StatementComponent {
             throw new SQLException("Temporary file already exists: " + tempPath);
         }
 
+        // Held while the rows are copied, so no other program's write is lost; released just
+        // before the files are swapped (Windows cannot rename a file that is open).
+        WriteLock lock = connection.lockForDdl(tableName);
         try {
             DbfWriter.createTable(tempPath, newFields, getCharset());
 
@@ -446,6 +461,9 @@ public class DdlExecutor extends StatementComponent {
                 }
             }
 
+            connection.endWrite(lock);
+            lock = null;
+
             // Swap with a backup so the original survives a failed rename.
             // Memo text was re-resolved into the new file, so old memo
             // files are replaced wholesale.
@@ -459,7 +477,10 @@ public class DdlExecutor extends StatementComponent {
                 java.io.File memo = new java.io.File(basePath + tableName + ext);
                 if (memo.exists()) {
                     backupDbt = new java.io.File(basePath + tempName + "_bak" + ext);
-                    memo.renameTo(backupDbt);
+                    if (!memo.renameTo(backupDbt)) {
+                        backupDbf.renameTo(original);
+                        throw new SQLException("Could not replace memo file: " + memo);
+                    }
                 }
             }
 
@@ -472,8 +493,16 @@ public class DdlExecutor extends StatementComponent {
                 }
                 throw new SQLException("Could not move rebuilt table into place: " + tempPath);
             }
-            if (tempDbt.exists()) {
-                tempDbt.renameTo(new java.io.File(basePath + tableName + ".dbt"));
+            if (tempDbt.exists()
+                    && !tempDbt.renameTo(new java.io.File(basePath + tableName + ".dbt"))) {
+                // without its memo file the new table is useless: put the old pair back
+                original.delete();
+                backupDbf.renameTo(original);
+                if (backupDbt != null) {
+                    String ext = backupDbt.getName().endsWith(".fpt") ? ".fpt" : ".dbt";
+                    backupDbt.renameTo(new java.io.File(basePath + tableName + ext));
+                }
+                throw new SQLException("Could not move rebuilt memo file into place: " + tempDbt);
             }
 
             backupDbf.delete();
@@ -483,6 +512,7 @@ public class DdlExecutor extends StatementComponent {
         } catch (IOException e) {
             throw SQLExceptionFactory.writeError("ALTER TABLE", e);
         } finally {
+            connection.endWrite(lock);
             // Clean up leftovers from a failed rebuild
             if (tempDbf.exists()) tempDbf.delete();
             if (tempDbt.exists()) tempDbt.delete();
@@ -503,20 +533,21 @@ public class DdlExecutor extends StatementComponent {
 
     /** DROP TABLE [IF EXISTS] name - removes the .dbf and companion files. */
     public int executeDropTable(String sql) throws SQLException {
-        String upper = sql.toUpperCase();
-        int tablePos = upper.indexOf("TABLE");
+        connection.beginDdl();
+        int tablePos = findTopLevelKeyword(sql, 0, "TABLE");
         if (tablePos < 0) {
             throw new SQLException("Only DROP TABLE is supported: " + sql);
         }
         String tableName = sql.substring(tablePos + 5).trim();
         boolean ifExists = false;
-        if (tableName.toUpperCase().startsWith("IF EXISTS")) {
+        if (tableName.toUpperCase(java.util.Locale.ROOT).startsWith("IF EXISTS")) {
             ifExists = true;
             tableName = tableName.substring("IF EXISTS".length()).trim();
         }
         if (tableName.endsWith(";")) {
             tableName = tableName.substring(0, tableName.length() - 1).trim();
         }
+        tableName = DBFConnection.normalizeTableName(tableName);
 
         String basePath = connection.getPath() + "/" + tableName;
         java.io.File dbf = new java.io.File(basePath + ".dbf");
@@ -524,6 +555,8 @@ public class DdlExecutor extends StatementComponent {
             if (ifExists) return 0;
             throw new SQLException("Table not found: " + tableName);
         }
+        // fails if another program holds a record or table lock
+        connection.endWrite(connection.lockForDdl(tableName));
         if (!dbf.delete()) {
             throw new SQLException("Could not delete table file: " + dbf);
         }

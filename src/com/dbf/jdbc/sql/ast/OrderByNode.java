@@ -25,6 +25,7 @@ public class OrderByNode extends ASTNode {
     
     public static class OrderItem extends ASTNode {
         private String columnName;
+        private String tableName;
         private boolean ascending = true;
         private ExpressionNode expression; // non-null for ORDER BY <expression>
         private AggregateNode aggregate;   // non-null for ORDER BY MAX(col), etc.
@@ -53,6 +54,15 @@ public class OrderByNode extends ASTNode {
 
         public boolean isAggregate() {
             return aggregate != null;
+        }
+
+        /** The qualifier in ORDER BY t.col, or null. */
+        public String getTableName() {
+            return tableName;
+        }
+
+        public void setTableName(String tableName) {
+            this.tableName = tableName;
         }
 
         public String getColumnName() {

@@ -51,6 +51,15 @@ public final class ParameterBinding {
         return "?" + index;
     }
 
+    /** A parameter marker in SQL that was not prepared with that many parameters. */
+    public static final class UnboundParameterException extends IllegalStateException {
+        private static final long serialVersionUID = 1L;
+
+        UnboundParameterException(String message) {
+            super(message);
+        }
+    }
+
     /** Whether {@code text} is exactly a marker such as {@code ?3}. */
     public static boolean isMarker(String text) {
         if (text.length() < 2 || text.charAt(0) != '?') {
@@ -74,11 +83,11 @@ public final class ParameterBinding {
     public static Object value(int index) {
         Object[] values = CURRENT.get();
         if (values == null) {
-            throw new IllegalStateException(
+            throw new UnboundParameterException(
                 "Parameter ?" + index + " used outside a PreparedStatement");
         }
         if (index < 1 || index > values.length) {
-            throw new IllegalStateException("Parameter index out of range: ?" + index
+            throw new UnboundParameterException("Parameter index out of range: ?" + index
                 + " (statement has " + values.length + " parameters)");
         }
         return values[index - 1];
@@ -112,7 +121,7 @@ public final class ParameterBinding {
         if (date instanceof java.sql.Date) {
             return date.toString();
         }
-        return new SimpleDateFormat("yyyy-MM-dd").format(date);
+        return new SimpleDateFormat("yyyy-MM-dd", java.util.Locale.ROOT).format(date);
     }
 
     /**

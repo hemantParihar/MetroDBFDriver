@@ -73,23 +73,23 @@ public class ExternalMergeSortOperator implements RowStream, FieldAwareStream {
         }
     }
 
-    public ExternalMergeSortOperator(RowStream input, OrderByNode orderBy, String[] columnNames) {
+    public ExternalMergeSortOperator(RowStream input, OrderByNode orderBy, String[] columnNames) throws SQLException {
         this(input, orderBy, columnNames, DEFAULT_MEMORY_LIMIT, DEFAULT_BUFFER_ROWS, 0);
     }
 
     /** Top-N variant: when {@code topN > 0}, only the N best rows are kept. */
     public ExternalMergeSortOperator(RowStream input, OrderByNode orderBy, String[] columnNames,
-                                     int topN) {
+                                     int topN) throws SQLException {
         this(input, orderBy, columnNames, DEFAULT_MEMORY_LIMIT, DEFAULT_BUFFER_ROWS, topN);
     }
 
     public ExternalMergeSortOperator(RowStream input, OrderByNode orderBy, String[] columnNames,
-                                     long memoryLimit, int bufferRows) {
+                                     long memoryLimit, int bufferRows) throws SQLException {
         this(input, orderBy, columnNames, memoryLimit, bufferRows, 0);
     }
 
     public ExternalMergeSortOperator(RowStream input, OrderByNode orderBy, String[] columnNames,
-                                     long memoryLimit, int bufferRows, int topN) {
+                                     long memoryLimit, int bufferRows, int topN) throws SQLException {
         this.input = input;
         this.columnNames = columnNames;
         this.columnTypes = input.getColumnTypes();
@@ -102,10 +102,11 @@ public class ExternalMergeSortOperator implements RowStream, FieldAwareStream {
         if (orderBy != null) {
             for (OrderByNode.OrderItem item : orderBy.getItems()) {
                 int idx = findColumnIndex(item.getColumnName());
-                if (idx >= 0) {
-                    sortCols.add(idx);
-                    sortAsc.add(item.isAscending());
+                if (idx < 0) {
+                    throw new SQLException("Unknown column in ORDER BY: " + item.getColumnName(), "42S22");
                 }
+                sortCols.add(idx);
+                sortAsc.add(item.isAscending());
             }
         }
         this.sortColumnIndexes = new int[sortCols.size()];

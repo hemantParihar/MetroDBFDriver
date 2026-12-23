@@ -114,7 +114,8 @@ public final class AggregateQueryExecutor {
                     allSpecs.add(hidden);
                 } else {
                     String name = item.isExpression() ? null : item.getColumnName();
-                    int li = name != null ? indexOfIgnoreCase(labels, name) : -1;
+                    // t.col always means the input column, not an output label
+                    int li = name != null && item.getTableName() == null ? indexOfIgnoreCase(labels, name) : -1;
                     if (li >= 0) {
                         // ORDER BY references an output column by name/alias.
                         sortPlan.add(new int[] { li, dir });
@@ -127,6 +128,9 @@ public final class AggregateQueryExecutor {
                         hidden.label = "__ORDERKEY";
                         hidden.scalarExpr = item.isExpression()
                             ? item.getExpression() : columnRefByName(name);
+                        if (!item.isExpression()) {
+                            hidden.scalarExpr.setTableName(item.getTableName());
+                        }
                         sortPlan.add(new int[] { allSpecs.size(), dir });
                         allSpecs.add(hidden);
                     }
@@ -139,6 +143,7 @@ public final class AggregateQueryExecutor {
         Object[] inRow;
         while ((inRow = cursor.next()) != null) {
             int recno = cursor.recno();
+            evaluator.setRecno(recno);
             if (where != null && !evaluator.matches(where, inRow, recno)) continue;
 
             List<Object> key = new ArrayList<>(groupKeys.size());
@@ -284,7 +289,7 @@ public final class AggregateQueryExecutor {
     private static DbfField inferOutputField(ItemSpec spec,
             RowExpressionEvaluator evaluator, List<DbfField> fields) {
         if (spec.isAggregate) {
-            switch (spec.function.toUpperCase()) {
+            switch (spec.function.toUpperCase(java.util.Locale.ROOT)) {
                 case "COUNT": return makeField(spec.label, 'N', 18, 0);
                 case "SUM":   return makeField(spec.label, 'N', 18, 2);
                 case "AVG":   return makeField(spec.label, 'N', 18, 6);
@@ -465,6 +470,7 @@ public final class AggregateQueryExecutor {
         }
         if (expr.getLeft() != null || expr.getRight() != null) {
             ExpressionNode copy = new ExpressionNode(expr.getToken());
+            copy.setIgnoreTrailingSpaces(expr.isIgnoreTrailingSpaces());
             copy.setLeft(substituteAggregates(expr.getLeft(), values));
             copy.setRight(substituteAggregates(expr.getRight(), values));
             return copy;
@@ -671,7 +677,7 @@ public final class AggregateQueryExecutor {
         }
 
         Object result(String function) {
-            switch (function.toUpperCase()) {
+            switch (function.toUpperCase(java.util.Locale.ROOT)) {
                 case "COUNT": return count;
                 // Type-preserving: SUM/AVG over integer values stay integer
                 // (SUM(int)->int, AVG(int)->int truncated); decimals stay Double.

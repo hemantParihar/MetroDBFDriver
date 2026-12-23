@@ -19,6 +19,7 @@ public class SelectNode extends ASTNode {
     private GroupByNode groupBy;
     private HavingNode having;
     private OrderByNode orderBy;
+    private boolean distinct = false;
     private int limit = -1; // -1 = no limit (TOP n / LIMIT n)
 
     public SelectNode() {
@@ -28,6 +29,15 @@ public class SelectNode extends ASTNode {
     /** Row limit from TOP n / LIMIT n, or -1 for no limit. */
     public int getLimit() {
         return limit;
+    }
+
+    /** SELECT DISTINCT: duplicate result rows are removed (before the row limit applies). */
+    public boolean isDistinct() {
+        return distinct;
+    }
+
+    public void setDistinct(boolean distinct) {
+        this.distinct = distinct;
     }
 
     public void setLimit(int limit) {

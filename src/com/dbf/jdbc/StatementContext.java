@@ -4,6 +4,8 @@ import java.nio.charset.Charset;
 import java.sql.SQLWarning;
 import java.util.List;
 
+import com.dbf.jdbc.storage.ScanGuard;
+
 /**
  * What the query planner and the DML/DDL executors need from the statement that runs them.
  * Implemented by {@link DBFStatement}; internal to the driver.
@@ -21,6 +23,9 @@ public interface StatementContext {
 
     /** Receives the RECNOs of rows inserted by the current statement (generated keys). */
     List<Integer> generatedKeys();
+
+    /** Cancel / query-timeout check for the statement's table scans. */
+    ScanGuard scanGuard();
 
     /** Appends a warning to the statement's warning chain. */
     void addWarning(SQLWarning warning);

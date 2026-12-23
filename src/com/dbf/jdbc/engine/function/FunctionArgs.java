@@ -19,6 +19,28 @@ final class FunctionArgs {
         return o == null ? "" : o.toString();
     }
 
+    /** Thrown for a NULL argument where a value is needed; the function's result is then NULL. */
+    static final class NullArgumentException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        private NullArgumentException() {
+            super("NULL argument", null, false, false); // no stack trace: used per row
+        }
+    }
+
+    private static final NullArgumentException NULL_ARGUMENT = new NullArgumentException();
+
+    /** Longest text SPACE, REPEAT, LPAD and RPAD may build. */
+    private static final int MAX_LENGTH = 1 << 20;
+
+    /** A requested text length: negative counts as 0, absurd sizes are an error, not a memory failure. */
+    static int length(long n) throws SQLException {
+        if (n > MAX_LENGTH) {
+            throw new SQLException("Text length " + n + " is too large (max " + MAX_LENGTH + ")", "22001");
+        }
+        return (int) Math.max(0, n);
+    }
+
     /** xBase-style truth: Boolean, non-zero number, or the text Y/T/TRUE/1. */
     static boolean toBoolean(Object o) {
         if (o == null) return false;
@@ -34,8 +56,14 @@ final class FunctionArgs {
         return (long) toDouble(o);
     }
 
+    /** Like {@link #toLong} but limited to the int range, so 99999999999 cannot wrap around. */
+    static int toInt(Object o) {
+        return (int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, toLong(o)));
+    }
+
     /** Numeric value of a number or numeric text; non-numeric text counts as 0. */
     static double toDouble(Object o) {
+        if (o == null) throw NULL_ARGUMENT;
         if (o instanceof Number) return ((Number) o).doubleValue();
         try {
             return Double.parseDouble(o.toString().trim());
@@ -46,6 +74,7 @@ final class FunctionArgs {
 
     /** A date value as LocalDate: java.sql/java.util dates, ISO yyyy-MM-dd or DBF yyyyMMdd text. */
     static java.time.LocalDate toDate(Object o) throws SQLException {
+        if (o == null) throw NULL_ARGUMENT;
         if (o instanceof java.sql.Date) {
             return ((java.sql.Date) o).toLocalDate();
         }
@@ -66,6 +95,7 @@ final class FunctionArgs {
 
     /** A value as Timestamp; date-only values are taken at midnight. */
     static java.sql.Timestamp toTimestamp(Object o) throws SQLException {
+        if (o == null) throw NULL_ARGUMENT;
         if (o instanceof java.sql.Timestamp) return (java.sql.Timestamp) o;
         if (o instanceof java.util.Date) return new java.sql.Timestamp(((java.util.Date) o).getTime());
         String s = o.toString().trim();

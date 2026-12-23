@@ -9,6 +9,7 @@ import com.dbf.jdbc.engine.expr.RowExpressionEvaluator;
 import com.dbf.jdbc.sql.ast.ColumnNode;
 import com.dbf.jdbc.sql.ast.ExpressionNode;
 import com.dbf.jdbc.sql.parser.TokenType;
+import com.dbf.jdbc.sql.parser.Token;
 import com.dbf.jdbc.storage.DbfField;
 import com.dbf.jdbc.storage.DbfType;
 
@@ -75,6 +76,18 @@ public class ExpressionProjectionOperator implements RowStream, FieldAwareStream
                     names.add(stripQualifier(inputNames[i]));
                     outFields.add(fieldFor(inputFields, i, stripQualifier(inputNames[i])));
                 }
+            } else if ("RECNO".equalsIgnoreCase(item.getColumnName()) && !item.isExpression()) {
+                ExpressionNode recno = new ExpressionNode(new Token(TokenType.IDENTIFIER, "RECNO", 0, 0));
+                recno.setColumnName("RECNO");
+                recno.setRecno(true);
+                emitters.add(new Emitter(-1, recno));
+                String name = item.getAlias() != null ? item.getAlias() : "RECNO";
+                names.add(name);
+                DbfField field = new DbfField();
+                field.setName(name);
+                field.setType('I');
+                field.setLength(10);
+                outFields.add(field);
             } else if (item.isExpression()) {
                 emitters.add(new Emitter(-1, item.getExpression()));
                 String name = item.getAlias() != null ? item.getAlias() : "EXPR" + names.size();
@@ -136,6 +149,7 @@ public class ExpressionProjectionOperator implements RowStream, FieldAwareStream
     public Object[] next() throws IOException, SQLException {
         Object[] row = input.next();
         if (row == null) return null;
+        evaluator.setRecno(input.currentRecno());
 
         Object[] out = new Object[emitters.size()];
         for (int i = 0; i < emitters.size(); i++) {

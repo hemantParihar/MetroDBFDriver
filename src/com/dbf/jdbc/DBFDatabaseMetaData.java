@@ -51,7 +51,7 @@ public class DBFDatabaseMetaData implements DatabaseMetaData {
     
     @Override
     public boolean isReadOnly() throws SQLException {
-        return true;
+        return connection.isReadOnly();
     }
     
     @Override
@@ -81,7 +81,7 @@ public class DBFDatabaseMetaData implements DatabaseMetaData {
     
     @Override
     public String getDatabaseProductVersion() throws SQLException {
-        return "1.0";
+        return "dBASE III/Clipper";
     }
     
     @Override
@@ -171,7 +171,7 @@ public class DBFDatabaseMetaData implements DatabaseMetaData {
     
     @Override
     public boolean supportsBatchUpdates() throws SQLException {
-        return false;
+        return true;
     }
     
     @Override
@@ -184,104 +184,105 @@ public class DBFDatabaseMetaData implements DatabaseMetaData {
     @Override
     public ResultSet getSchemas() throws SQLException {
         List<String[]> rows = new ArrayList<>();
-        rows.add(new String[]{"", null});
         return createStringResultSet(new String[]{"TABLE_SCHEM", "TABLE_CATALOG"}, rows);
     }
     
-    @Override
-    public ResultSet getTables(String catalog, String schemaPattern, String tableNamePattern, String[] types) throws SQLException {
-        File dir = new File(connection.getPath());
-        File[] files = dir.listFiles((d, name) -> name.toLowerCase().endsWith(".dbf"));
-        
-        List<String[]> rows = new ArrayList<>();
+    /** The .dbf files whose table name matches the pattern, sorted by name. */
+    private List<File> tableFiles(String catalog, String schemaPattern, String tableNamePattern) {
+        List<File> out = new ArrayList<>();
+        // there are no schemas, and the only catalog is the folder
+        if (schemaPattern != null && !schemaPattern.isEmpty() && !schemaPattern.equals("%")
+                || catalog != null && !catalog.isEmpty() && !catalog.equalsIgnoreCase(connection.getPath())) {
+            return out;
+        }
+        File[] files = new File(connection.getPath()).listFiles(
+            (d, name) -> name.toLowerCase(java.util.Locale.ROOT).endsWith(".dbf"));
         if (files != null) {
             for (File file : files) {
-                String name = file.getName().substring(0, file.getName().length() - 4);
-                if (tableNamePattern == null || matchesPattern(name, tableNamePattern)) {
-                    rows.add(new String[]{
-                        connection.getPath(), // TABLE_CAT
-                        null,                 // TABLE_SCHEM
-                        name,                 // TABLE_NAME
-                        "TABLE",              // TABLE_TYPE
-                        "DBF File"            // REMARKS
-                    });
+                if (matchesPattern(tableName(file), tableNamePattern)) {
+                    out.add(file);
                 }
             }
         }
-        
-        return createStringResultSet(new String[]{
-            "TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "TABLE_TYPE", "REMARKS"
+        out.sort((a, b) -> tableName(a).compareToIgnoreCase(tableName(b)));
+        return out;
+    }
+
+    private static String tableName(File dbf) {
+        return dbf.getName().substring(0, dbf.getName().length() - 4);
+    }
+
+    @Override
+    public ResultSet getTables(String catalog, String schemaPattern, String tableNamePattern, String[] types) throws SQLException {
+        List<String[]> rows = new ArrayList<>();
+        boolean wanted = types == null;
+        if (types != null) {
+            for (String type : types) {
+                wanted |= "TABLE".equalsIgnoreCase(type);
+            }
+        }
+        if (wanted) {
+            for (File file : tableFiles(catalog, schemaPattern, tableNamePattern)) {
+                rows.add(new String[] { connection.getPath(), null, tableName(file), "TABLE", "DBF File",
+                    null, null, null, null, null });
+            }
+        }
+        return createStringResultSet(new String[] {
+            "TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "TABLE_TYPE", "REMARKS",
+            "TYPE_CAT", "TYPE_SCHEM", "TYPE_NAME", "SELF_REFERENCING_COL_NAME", "REF_GENERATION"
         }, rows);
     }
-    
+
     @Override
     public ResultSet getColumns(String catalog, String schemaPattern, String tableNamePattern, String columnNamePattern) throws SQLException {
         List<Object[]> rows = new ArrayList<>();
-        
-        File dir = new File(connection.getPath());
-        File[] files = dir.listFiles((d, name) -> name.toLowerCase().endsWith(".dbf"));
-        
-        if (files != null) {
-            for (File file : files) {
-                String tableName = file.getName().substring(0, file.getName().length() - 4);
-                if (tableNamePattern == null || matchesPattern(tableName, tableNamePattern)) {
-                    try {
-                        DbfReader reader = new DbfReader(file.getPath(),getCharset());
-                        int ordinal = 1;
-                        for (DbfField field : reader.getHeader().getFields()) {
-                            String colName = field.getName();
-                            if (columnNamePattern == null || matchesPattern(colName, columnNamePattern)) {
-                                rows.add(new Object[]{
-                                    connection.getPath(),                      // TABLE_CAT
-                                    null,                                      // TABLE_SCHEM
-                                    tableName,                                 // TABLE_NAME
-                                    colName,                                   // COLUMN_NAME
-                                    mapTypeToSQL(field.getType()),             // DATA_TYPE
-                                    getTypeName(field.getType()),              // TYPE_NAME
-                                    field.getLength(),                         // COLUMN_SIZE
-                                    0,                                         // BUFFER_LENGTH
-                                    field.getDecimalCount(),                   // DECIMAL_DIGITS
-                                    10,                                        // NUM_PREC_RADIX
-                                    columnNullableUnknown,                     // NULLABLE
-                                    null,                                      // REMARKS
-                                    null,                                      // COLUMN_DEF
-                                    0,                                         // SQL_DATA_TYPE
-                                    0,                                         // SQL_DATETIME_SUB
-                                    field.getLength(),                         // CHAR_OCTET_LENGTH
-                                    ordinal++,                                 // ORDINAL_POSITION
-                                    "YES"                                      // IS_NULLABLE
-                                });
-                            }
-                        }
-                        reader.close();
-                    } catch (Exception e) {
-                        // Skip file if can't read
+        for (File file : tableFiles(catalog, schemaPattern, tableNamePattern)) {
+            try (DbfReader reader = new DbfReader(file.getPath(), getCharset())) {
+                int ordinal = 0;
+                for (DbfField field : reader.getHeader().getFields()) {
+                    ordinal++; // position in the table, also when the pattern skips columns
+                    if (!matchesPattern(field.getName(), columnNamePattern)) {
+                        continue;
                     }
+                    rows.add(new Object[] {
+                        connection.getPath(),                      // TABLE_CAT
+                        null,                                      // TABLE_SCHEM
+                        tableName(file),                           // TABLE_NAME
+                        field.getName(),                           // COLUMN_NAME
+                        mapTypeToSQL(field.getType()),             // DATA_TYPE
+                        getTypeName(field.getType()),              // TYPE_NAME
+                        field.getLength(),                         // COLUMN_SIZE
+                        0,                                         // BUFFER_LENGTH
+                        field.getDecimalCount(),                   // DECIMAL_DIGITS
+                        10,                                        // NUM_PREC_RADIX
+                        columnNullable,                            // NULLABLE (a blank field is NULL)
+                        null,                                      // REMARKS
+                        null,                                      // COLUMN_DEF
+                        0,                                         // SQL_DATA_TYPE
+                        0,                                         // SQL_DATETIME_SUB
+                        field.getLength(),                         // CHAR_OCTET_LENGTH
+                        ordinal,                                   // ORDINAL_POSITION
+                        "YES",                                     // IS_NULLABLE
+                        null, null, null, null,                    // SCOPE_*, SOURCE_DATA_TYPE
+                        "NO",                                      // IS_AUTOINCREMENT
+                        "NO"                                       // IS_GENERATEDCOLUMN
+                    });
                 }
+            } catch (java.io.IOException | RuntimeException e) {
+                // one damaged file must not hide the others, but say so
+                connection.addWarning(new java.sql.SQLWarning("Table " + tableName(file)
+                    + " skipped: " + e.getMessage(), "01000"));
             }
         }
-        
-        return createObjectResultSet(new String[]{
+        return createObjectResultSet(new String[] {
             "TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "COLUMN_NAME", "DATA_TYPE",
             "TYPE_NAME", "COLUMN_SIZE", "BUFFER_LENGTH", "DECIMAL_DIGITS", "NUM_PREC_RADIX",
             "NULLABLE", "REMARKS", "COLUMN_DEF", "SQL_DATA_TYPE", "SQL_DATETIME_SUB",
-            "CHAR_OCTET_LENGTH", "ORDINAL_POSITION", "IS_NULLABLE"
+            "CHAR_OCTET_LENGTH", "ORDINAL_POSITION", "IS_NULLABLE",
+            "SCOPE_CATALOG", "SCOPE_SCHEMA", "SCOPE_TABLE", "SOURCE_DATA_TYPE",
+            "IS_AUTOINCREMENT", "IS_GENERATEDCOLUMN"
         }, rows);
     }
-    
-//    private int mapTypeToSQL(char dbfType) {
-//        switch (dbfType) {
-//            case 'C': return Types.VARCHAR;
-//            case 'N':
-//            case 'F':
-//            case 'O': return Types.DOUBLE;
-//            case 'D': return Types.DATE;
-//            case 'L': return Types.BOOLEAN;
-//            case 'I': return Types.INTEGER;
-//            case 'M': return Types.CLOB;
-//            default: return Types.VARCHAR;
-//        }
-//    }
 
     private int mapTypeToSQL(char dbfType) {
         // Single source of truth: see DbfType
@@ -306,11 +307,17 @@ public class DBFDatabaseMetaData implements DatabaseMetaData {
      * JDBC metadata pattern match: % = any run, _ = any one character, everything else literal.
      * Case-insensitive, because table names are file names and DBF field names are upper case.
      */
-    private boolean matchesPattern(String name, String pattern) {
+    private static boolean matchesPattern(String name, String pattern) {
         if (pattern == null) return true;
         StringBuilder regex = new StringBuilder();
+        boolean escaped = false;
         for (char ch : pattern.toCharArray()) {
-            if (ch == '%') {
+            if (escaped) {
+                regex.append(java.util.regex.Pattern.quote(String.valueOf(ch)));
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true; // getSearchStringEscape()
+            } else if (ch == '%') {
                 regex.append(".*");
             } else if (ch == '_') {
                 regex.append('.');
@@ -336,9 +343,6 @@ public class DBFDatabaseMetaData implements DatabaseMetaData {
         return new DBFResultSet(new MaterializedRowStream(rows, columns), null);
     }
     
-    
-    // Many DatabaseMetaData methods omitted for brevity
-    // Implement as needed for your use case
     
     @Override
     public <T> T unwrap(Class<T> iface) throws SQLException {
@@ -469,7 +473,7 @@ public class DBFDatabaseMetaData implements DatabaseMetaData {
 	public ResultSet getIndexInfo(String catalog, String schema, String table,
 			boolean unique, boolean approximate) throws SQLException {
 		List<Object[]> rows = new ArrayList<>();
-		if (table != null) {
+		if (table != null && !unique) { // .NTX files do not record uniqueness
 			File dbf = new File(connection.getPath(), table + ".DBF");
 			if (!dbf.exists()) {
 				dbf = new File(connection.getPath(), table + ".dbf");
@@ -683,7 +687,7 @@ public class DBFDatabaseMetaData implements DatabaseMetaData {
 
 	@Override
 	public String getSearchStringEscape() throws SQLException {
-		return "";
+		return "\\";
 	}
 
 	@Override
@@ -1122,11 +1126,12 @@ public class DBFDatabaseMetaData implements DatabaseMetaData {
             "SQL_DATA_TYPE", "SQL_DATETIME_SUB", "NUM_PREC_RADIX" };
         List<Object[]> rows = new ArrayList<>();
         rows.add(typeRow("CHARACTER", Types.CHAR, 254, "'", "'", "length", true, 0, 0));
-        rows.add(typeRow("NUMERIC", Types.NUMERIC, 20, null, null, "precision,scale", false, 0, 18));
-        rows.add(typeRow("FLOAT", Types.NUMERIC, 20, null, null, "precision,scale", false, 0, 18));
+        rows.add(typeRow("NUMERIC", Types.NUMERIC, 19, null, null, "precision,scale", false, 0, 18));
+        rows.add(typeRow("FLOAT", Types.NUMERIC, 19, null, null, "precision,scale", false, 0, 18));
         rows.add(typeRow("DATE", Types.DATE, 8, "#", "#", null, false, 0, 0));
         rows.add(typeRow("LOGICAL", Types.BOOLEAN, 1, null, null, null, false, 0, 0));
         rows.add(typeRow("MEMO", Types.LONGVARCHAR, Integer.MAX_VALUE, "'", "'", null, true, 0, 0));
+        rows.sort((a, b) -> Integer.compare((Integer) a[1], (Integer) b[1])); // required order
         return createObjectResultSet(cols, rows);
     }
 

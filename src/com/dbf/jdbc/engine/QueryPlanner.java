@@ -15,10 +15,13 @@ import com.dbf.jdbc.engine.operator.ExternalMergeSortOperator;
 import com.dbf.jdbc.engine.operator.FieldAwareStream;
 import com.dbf.jdbc.engine.operator.GraceHashJoinOperator;
 import com.dbf.jdbc.engine.operator.HashJoinOperator;
+import com.dbf.jdbc.engine.operator.LimitOperator;
 import com.dbf.jdbc.engine.operator.ProjectedReaderStream;
 import com.dbf.jdbc.engine.operator.RecnoListScanOperator;
 import com.dbf.jdbc.engine.operator.RowStream;
 import com.dbf.jdbc.engine.operator.StreamingTableScanOperator;
+import com.dbf.jdbc.engine.expr.RowExpressionEvaluator;
+import com.dbf.jdbc.error.SQLExceptionFactory;
 import com.dbf.jdbc.index.ntx.NtxPlanner;
 import com.dbf.jdbc.sql.ast.ColumnNode;
 import com.dbf.jdbc.sql.ast.ExpressionNode;
@@ -88,7 +91,7 @@ public class QueryPlanner extends StatementComponent {
             }
         }
 
-        if (hasJoin || hasComputed || hasExprOrderBy) {
+        if (hasJoin || hasComputed || hasExprOrderBy || sortsByUnselectedColumn(selectNode)) {
             // General pipeline: scan(s) -> joins -> WHERE -> ORDER BY -> project
             return buildExpressionPipeline(reader, selectNode);
         }
@@ -109,6 +112,42 @@ public class QueryPlanner extends StatementComponent {
     private static boolean hasComputedSelectItems(SelectNode selectNode) {
         for (ColumnNode col : selectNode.getColumns()) {
             if (col.isExpression()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** scan(s) -> joins -> WHERE -> ORDER BY -> projection, for a query or a derived table. */
+    private RowStream selectStream(DbfReader reader, SelectNode selectNode,
+            List<DbfReader> openedReaders, List<DbfField> combinedFields, int limit)
+            throws IOException, SQLException {
+        RowStream stream = buildScanJoinStream(reader, selectNode, openedReaders, combinedFields);
+        if (selectNode.getWhere() != null) {
+            stream = new ExpressionFilterOperator(stream, selectNode.getWhere().getCondition());
+        }
+        if (selectNode.getOrderBy() != null) {
+            stream = applyOrderBy(stream, selectNode, combinedFields, limit);
+        }
+        List<ColumnNode> items = selectNode.getColumns();
+        if (!items.isEmpty()) {
+            stream = new ExpressionProjectionOperator(stream, items, combinedFields);
+        }
+        return stream;
+    }
+
+    /** ORDER BY a column that is not in the select list: the rows must be sorted before projection. */
+    private static boolean sortsByUnselectedColumn(SelectNode selectNode) {
+        if (selectNode.getOrderBy() == null || selectNode.getColumns().isEmpty()) {
+            return false;
+        }
+        for (OrderByNode.OrderItem item : selectNode.getOrderBy().getItems()) {
+            boolean selected = false;
+            for (ColumnNode col : selectNode.getColumns()) {
+                String label = col.getAlias() != null ? col.getAlias() : col.getColumnName();
+                selected |= col.isStar() || label.equalsIgnoreCase(item.getColumnName());
+            }
+            if (!selected) {
                 return true;
             }
         }
@@ -142,24 +181,8 @@ public class QueryPlanner extends StatementComponent {
         }
         List<DbfField> combinedFields = new ArrayList<>();
         try {
-            RowStream stream =
-                buildScanJoinStream(reader, selectNode, openedReaders, combinedFields);
-
-            if (selectNode.getWhere() != null) {
-                stream = new ExpressionFilterOperator(stream,
-                    selectNode.getWhere().getCondition());
-            }
-
-            if (selectNode.getOrderBy() != null) {
-                stream = applyOrderBy(stream, selectNode.getOrderBy(), combinedFields,
-                    effectiveLimit(selectNode));
-            }
-
-            List<ColumnNode> items = selectNode.getColumns();
-            if (!items.isEmpty()) {
-                stream = new ExpressionProjectionOperator(stream, items, combinedFields);
-            }
-
+            RowStream stream = selectStream(reader, selectNode, openedReaders, combinedFields,
+                effectiveLimit(selectNode));
             return new DBFResultSet(stream, null);
         } catch (SQLException | RuntimeException e) {
             closeQuietly(openedReaders);
@@ -177,7 +200,8 @@ public class QueryPlanner extends StatementComponent {
      * projection pipeline as a scan, so results are identical. Re-applying the
      * full WHERE also discards any false positives from an out-of-date index.
      */
-    private DBFResultSet tryIndexSeek(DbfReader reader, SelectNode selectNode) {
+    private DBFResultSet tryIndexSeek(DbfReader reader, SelectNode selectNode)
+            throws SQLException {
         NtxPlanner.Match match;
         try {
             java.util.List<DbfField> fields = reader.getHeader().getFields();
@@ -191,6 +215,9 @@ public class QueryPlanner extends StatementComponent {
             int limit = selectNode.getLimit();
             if (context.maxRows() > 0) {
                 limit = limit < 0 ? context.maxRows() : Math.min(limit, context.maxRows());
+            }
+            if (selectNode.isDistinct()) {
+                limit = -1; // counts distinct rows, which only the result set knows
             }
             match = NtxPlanner.plan(connection.getPath(), table,
                 fields, selectNode.getWhere().getCondition(),
@@ -225,7 +252,7 @@ public class QueryPlanner extends StatementComponent {
             // When the index already returns rows in the requested order, skip
             // the sort entirely (the seek even stopped after TOP n rows).
             if (selectNode.getOrderBy() != null && !match.ordered) {
-                stream = applyOrderBy(stream, selectNode.getOrderBy(), combinedFields,
+                stream = applyOrderBy(stream, selectNode, combinedFields,
                     effectiveLimit(selectNode));
             }
             List<ColumnNode> items = selectNode.getColumns();
@@ -239,7 +266,7 @@ public class QueryPlanner extends StatementComponent {
             } catch (IOException suppressed) {
                 // original failure is more informative
             }
-            throw new RuntimeException(e);
+            throw SQLExceptionFactory.internal(e);
         }
     }
 
@@ -335,7 +362,7 @@ public class QueryPlanner extends StatementComponent {
             } else {
                 String rightTable = join.getRightTable();
                 String rightPath = connection.getPath() + "/" + rightTable + ".dbf";
-                DbfReader rightReader = new DbfReader(rightPath, getCharset());
+                DbfReader rightReader = openReader(rightPath);
                 openedReaders.add(rightReader);
 
                 StreamingTableScanOperator scan =
@@ -364,13 +391,13 @@ public class QueryPlanner extends StatementComponent {
     private RowStream buildSubqueryStream(SelectNode sub, List<DbfReader> openedReaders)
             throws IOException, SQLException {
         if (sub.getFrom() == null || sub.getFrom().isSubquery()
-                || !sub.getJoins().isEmpty()) {
+                || !sub.getJoins().isEmpty() || sub.isDistinct()) {
             throw new SQLException(
-                "Only uncorrelated single-table subqueries are supported in FROM/JOIN");
+                "Only uncorrelated single-table subqueries without DISTINCT are supported in FROM/JOIN");
         }
         String subTable = sub.getFrom().getTableName();
         DbfReader subReader =
-            new DbfReader(connection.getPath() + "/" + subTable + ".dbf", getCharset());
+            openReader(connection.getPath() + "/" + subTable + ".dbf");
         openedReaders.add(subReader);
 
         boolean subAgg = sub.hasAggregates() || sub.getGroupBy() != null;
@@ -381,20 +408,16 @@ public class QueryPlanner extends StatementComponent {
                 decodeMask(subReader, sub));
             subReader.close();
             openedReaders.remove(subReader);
-            return aggregated;
+            return limited(aggregated, sub);
         }
 
-        // Plain subquery: projected scan + optional WHERE / ORDER BY. The reader
-        // stays owned by the returned stream (closed via the outer close cascade).
-        RowStream s = new ProjectedReaderStream(subReader, sub);
-        if (sub.getWhere() != null) {
-            s = new ExpressionFilterOperator(s, sub.getWhere().getCondition());
-        }
-        if (sub.getOrderBy() != null) {
-            s = new ExternalMergeSortOperator(s, sub.getOrderBy(),
-                s.getColumnNames(), effectiveLimit(sub));
-        }
-        return s;
+        // The reader stays owned by the returned stream (closed via the outer close cascade).
+        return limited(selectStream(subReader, sub, openedReaders, new ArrayList<>(), sub.getLimit()), sub);
+    }
+
+    /** Applies a derived table's own TOP n / LIMIT n. */
+    private static RowStream limited(RowStream stream, SelectNode sub) {
+        return sub.getLimit() >= 0 ? new LimitOperator(stream, sub.getLimit()) : stream;
     }
 
     /**
@@ -488,8 +511,10 @@ public class QueryPlanner extends StatementComponent {
      * projection.
      */
     private RowStream applyOrderBy(RowStream stream,
-            OrderByNode orderBy,
+            SelectNode selectNode,
             List<DbfField> combinedFields, int limit) throws SQLException {
+        OrderByNode orderBy = selectNode.getOrderBy();
+        RowExpressionEvaluator columns = new RowExpressionEvaluator(stream.getColumnNames());
         List<ExpressionNode> keyExprs = new ArrayList<>();
         List<String> keyNames = new ArrayList<>();
         OrderByNode keyOrder =
@@ -507,6 +532,11 @@ public class QueryPlanner extends StatementComponent {
                     new Token(TokenType.IDENTIFIER,
                         item.getColumnName(), 0, 0));
                 expr.setColumnName(item.getColumnName());
+                expr.setTableName(item.getTableName());
+                if (columns.columnIndex(item.getTableName(), item.getColumnName()) < 0
+                        && !"RECNO".equalsIgnoreCase(item.getColumnName())) {
+                    expr = aliasedItem(selectNode, item);
+                }
             }
             keyExprs.add(expr);
             keyNames.add(keyName);
@@ -514,9 +544,38 @@ public class QueryPlanner extends StatementComponent {
                 keyName, item.isAscending()));
         }
 
+        if (selectNode.getJoins().isEmpty() && !selectNode.getFrom().isSubquery()
+                && columns.columnIndex(null, "RECNO") < 0) {
+            // keep the record number, so RECNO() can still be selected after the sort
+            ExpressionNode recno = new ExpressionNode(new Token(TokenType.IDENTIFIER, "RECNO", 0, 0));
+            recno.setColumnName("RECNO");
+            recno.setRecno(true);
+            keyExprs.add(recno);
+            keyNames.add("RECNO");
+        }
+
         ExpressionProjectionOperator augmented =
             new ExpressionProjectionOperator(stream, combinedFields, keyExprs, keyNames);
         return new ExternalMergeSortOperator(augmented, keyOrder, augmented.getColumnNames(), limit);
+    }
+
+    /** The select item whose alias ORDER BY names, as an expression over the input columns. */
+    private static ExpressionNode aliasedItem(SelectNode selectNode, OrderByNode.OrderItem item)
+            throws SQLException {
+        for (ColumnNode col : selectNode.getColumns()) {
+            if (item.getTableName() == null && item.getColumnName().equalsIgnoreCase(col.getAlias())) {
+                if (col.isExpression()) {
+                    return col.getExpression();
+                }
+                ExpressionNode ref = new ExpressionNode(
+                    new Token(TokenType.IDENTIFIER, col.getColumnName(), 0, 0));
+                ref.setColumnName(col.getColumnName());
+                ref.setTableName(col.getTableName());
+                ref.setRecno("RECNO".equalsIgnoreCase(col.getColumnName()));
+                return ref;
+            }
+        }
+        throw new SQLException("Unknown column in ORDER BY: " + item.getColumnName(), "42S22");
     }
 
     /**
@@ -525,6 +584,9 @@ public class QueryPlanner extends StatementComponent {
      * sort use a bounded Top-N heap instead of a full sort.
      */
     private int effectiveLimit(SelectNode selectNode) {
+        if (selectNode.isDistinct()) {
+            return -1; // the limit counts distinct rows: DBFResultSet applies it
+        }
         int lim = selectNode.getLimit();
         if (context.maxRows() > 0) {
             lim = lim < 0 ? context.maxRows() : Math.min(lim, context.maxRows());

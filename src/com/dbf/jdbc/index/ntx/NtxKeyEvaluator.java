@@ -33,7 +33,7 @@ public final class NtxKeyEvaluator {
     public NtxKeyEvaluator(List<DbfField> fields) {
         this.fields = fields;
         for (DbfField f : fields) {
-            fieldsByName.put(f.getName().toUpperCase(), f);
+            fieldsByName.put(f.getName().toUpperCase(java.util.Locale.ROOT), f);
         }
     }
 
@@ -65,7 +65,7 @@ public final class NtxKeyEvaluator {
     }
 
     private Object sampleValue(String name) {
-        DbfField f = fieldsByName.get(name.toUpperCase());
+        DbfField f = fieldsByName.get(name.toUpperCase(java.util.Locale.ROOT));
         if (f == null) {
             return null;
         }
@@ -96,7 +96,7 @@ public final class NtxKeyEvaluator {
 
         // Bare identifier -> a field; char fields contribute their fixed-width
         // value (padded with spaces, matching how DBF stores them).
-        DbfField f = fieldsByName.get(term.toUpperCase());
+        DbfField f = fieldsByName.get(term.toUpperCase(java.util.Locale.ROOT));
         if (f != null) {
             char type = Character.toUpperCase(f.getType());
             if (type == 'C') {
@@ -110,7 +110,7 @@ public final class NtxKeyEvaluator {
     }
 
     private String evalFunction(Call call, Function<String, Object> values, long recno) {
-        String fn = call.name.toUpperCase();
+        String fn = call.name.toUpperCase(java.util.Locale.ROOT);
         List<String> a = call.args;
         switch (fn) {
             case "RECNO":
@@ -119,12 +119,12 @@ public final class NtxKeyEvaluator {
             case "UPPER":
             case "UCASE": {
                 String s = evalString(a.get(0), values, recno);
-                return s == null ? null : s.toUpperCase();
+                return s == null ? null : s.toUpperCase(java.util.Locale.ROOT);
             }
             case "LOWER":
             case "LCASE": {
                 String s = evalString(a.get(0), values, recno);
-                return s == null ? null : s.toLowerCase();
+                return s == null ? null : s.toLowerCase(java.util.Locale.ROOT);
             }
             case "LTRIM": {
                 String s = evalString(a.get(0), values, recno);
@@ -177,7 +177,7 @@ public final class NtxKeyEvaluator {
         term = term.trim();
         Call call = asCall(term);
         if (call != null) {
-            String fn = call.name.toUpperCase();
+            String fn = call.name.toUpperCase(java.util.Locale.ROOT);
             if (fn.equals("RECNO") || fn.equals("RECN")) {
                 return recno;
             }
@@ -193,7 +193,7 @@ public final class NtxKeyEvaluator {
             }
             return 0;
         }
-        DbfField f = fieldsByName.get(term.toUpperCase());
+        DbfField f = fieldsByName.get(term.toUpperCase(java.util.Locale.ROOT));
         if (f != null) {
             Object v = values.apply(f.getName());
             if (v instanceof Number) {
@@ -218,7 +218,7 @@ public final class NtxKeyEvaluator {
     }
 
     private Object fieldValue(String name, Function<String, Object> values) {
-        DbfField f = fieldsByName.get(name.trim().toUpperCase());
+        DbfField f = fieldsByName.get(name.trim().toUpperCase(java.util.Locale.ROOT));
         return f == null ? null : values.apply(f.getName());
     }
 
@@ -234,7 +234,7 @@ public final class NtxKeyEvaluator {
     private static String clipperStr(double value, int width, int dec) {
         String body;
         if (dec > 0) {
-            body = String.format("%." + dec + "f", value);
+            body = String.format(java.util.Locale.ROOT, "%." + dec + "f", value);
         } else {
             body = Long.toString(Math.round(value));
         }

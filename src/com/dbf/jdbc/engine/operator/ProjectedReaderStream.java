@@ -147,7 +147,7 @@ public class ProjectedReaderStream implements RowStream, FieldAwareStream {
         }
         if (n.isColumn()) {
             if (!n.isRecno() && n.getColumnName() != null) {
-                out.add(n.getColumnName().toUpperCase());
+                out.add(n.getColumnName().toUpperCase(java.util.Locale.ROOT));
             }
             return;
         }

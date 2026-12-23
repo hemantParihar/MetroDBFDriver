@@ -42,24 +42,68 @@ public class DbfWriter implements Closeable {
         this.charset = charset;
         
         this.header = new DbfHeader();
-        if (file.length() >= DbfHeader.FIXED_HEADER_SIZE) {
+        try {
+            // a damaged header (or a file too short to have one) is an error, never rewritten
             this.header.read(this.file, charset);
-        } else {
-            initializeNewHeader();
-        }
-        
-        // Initialize memo file if needed (created if missing)
-        if (header.hasMemo()) {
-            this.memoFile = new MemoFile(filePath, charset, true);
-            this.hasMemo = this.memoFile.hasMemoFile();
+            // Initialize memo file if needed (created if missing)
+            if (header.hasMemo()) {
+                this.memoFile = new MemoFile(filePath, charset, true);
+                this.hasMemo = this.memoFile.hasMemoFile();
+            }
+        } catch (IOException | RuntimeException e) {
+            try {
+                this.file.close(); // an open handle would block PACK/REINDEX elsewhere
+            } catch (IOException suppressed) {
+                e.addSuppressed(suppressed);
+            }
+            throw e;
         }
     }
-    
-    private void initializeNewHeader() {
-        header.setVersion(DbfFormat.DBF_III_PLUS_NO_MEMO);
-        header.setLastUpdate(new java.util.Date());
-        header.setRecordCount(0);
-        header.setFields(new ArrayList<>());
+
+    // Problems that do not stop a write but lose text, one message per column.
+    private final java.util.Map<String, String> lossyColumns = new java.util.LinkedHashMap<>();
+
+    /** Messages about text values that were cut to the column width or not encodable. */
+    public java.util.Collection<String> getLossyColumns() {
+        return lossyColumns.values();
+    }
+
+    /**
+     * The value's bytes in the table's code page, cut to {@code max} bytes at a character
+     * boundary (a multi-byte character is never split) and blank-padded.
+     */
+    private byte[] encodeText(String text, DbfField field) {
+        int max = field.getLength();
+        byte[] encoded = text.getBytes(charset);
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) > 127) {
+                if (!charset.newEncoder().canEncode(text)) {
+                    lossyColumns.putIfAbsent(field.getName(), "Column " + field.getName()
+                        + ": some characters do not exist in " + charset.name() + " and were stored as '?'");
+                }
+                break;
+            }
+        }
+        if (encoded.length <= max) {
+            return padRight(encoded, max);
+        }
+        java.nio.ByteBuffer out = java.nio.ByteBuffer.allocate(max);
+        java.nio.CharBuffer in = java.nio.CharBuffer.wrap(text);
+        charset.newEncoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPLACE)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPLACE).encode(in, out, true);
+        if (!in.toString().trim().isEmpty()) { // dropping only pad spaces loses nothing
+            lossyColumns.putIfAbsent(field.getName(), "Column " + field.getName()
+                + ": value cut to the column width of " + max + " bytes");
+        }
+        return padRight(Arrays.copyOf(out.array(), out.position()), max);
+    }
+
+    /** Throws if {@code value} cannot be stored in the field; writes nothing. */
+    public void checkValue(int fieldIndex, Object value) throws IOException {
+        DbfField field = header.getFields().get(fieldIndex);
+        if (field.getType() != DbfFormat.FIELD_TYPE_MEMO) { // encoding a memo would append it
+            formatValue(value, field);
+        }
     }
 
     /**
@@ -306,11 +350,7 @@ public class DbfWriter implements Closeable {
         String str;
         switch (field.getType()) {
             case DbfFormat.FIELD_TYPE_CHARACTER:
-                str = value.toString();
-                if (str.length() > field.getLength()) {
-                    str = str.substring(0, field.getLength());
-                }
-                return padRight(str.getBytes(charset), field.getLength());
+                return encodeText(value.toString(), field);
                 
             case DbfFormat.FIELD_TYPE_NUMERIC:
             case DbfFormat.FIELD_TYPE_FLOAT:
@@ -325,7 +365,7 @@ public class DbfWriter implements Closeable {
                         return spaces(field.getLength());
                     }
                     try {
-                        num = Double.parseDouble(text);
+                        num = new java.math.BigDecimal(text);
                     } catch (NumberFormatException e) {
                         throw new DbfValidationException("Value '" + text
                             + "' is not numeric (column " + field.getName() + ")",
@@ -336,8 +376,13 @@ public class DbfWriter implements Closeable {
                 // built format string on every field of every row -- a major
                 // batch-insert cost). Produces the identical right-justified,
                 // space-padded text that "%<len>d" / "%<len>.<dec>f" did.
-                if (field.getDecimalCount() == 0) {
+                if (field.getDecimalCount() == 0 && (num instanceof Long || num instanceof Integer
+                        || num instanceof Short || num instanceof Byte)) {
                     str = Long.toString(num.longValue());
+                } else if (!(num instanceof Double || num instanceof Float)) {
+                    // exact types keep every digit (a double holds only 15-17)
+                    str = new java.math.BigDecimal(num.toString())
+                        .setScale(field.getDecimalCount(), java.math.RoundingMode.HALF_UP).toPlainString();
                 } else {
                     double d = num.doubleValue();
                     if (Double.isNaN(d) || Double.isInfinite(d)) {
@@ -354,7 +399,7 @@ public class DbfWriter implements Closeable {
                         .toPlainString();
                     // BigDecimal has no signed zero, but Formatter keeps the sign
                     // ("%.2f" of -0.001 -> "-0.00"). Match it for byte-identical output.
-                    if (str.charAt(0) != '-'
+                    if (field.getDecimalCount() > 0 && str.charAt(0) != '-'
                             && (Double.doubleToRawLongBits(d) & Long.MIN_VALUE) != 0L) {
                         str = "-" + str;
                     }
@@ -372,12 +417,12 @@ public class DbfWriter implements Closeable {
                 if (value instanceof java.sql.Date) {
                     // Calendar-free fast path for the common JDBC date type.
                     java.time.LocalDate d = ((java.sql.Date) value).toLocalDate();
-                    str = String.format("%04d%02d%02d", d.getYear(), d.getMonthValue(), d.getDayOfMonth());
+                    str = String.format(java.util.Locale.ROOT, "%04d%02d%02d", d.getYear(), d.getMonthValue(), d.getDayOfMonth());
                 } else if (value instanceof java.time.LocalDate) {
                     java.time.LocalDate d = (java.time.LocalDate) value;
-                    str = String.format("%04d%02d%02d", d.getYear(), d.getMonthValue(), d.getDayOfMonth());
+                    str = String.format(java.util.Locale.ROOT, "%04d%02d%02d", d.getYear(), d.getMonthValue(), d.getDayOfMonth());
                 } else if (value instanceof java.util.Date) {
-                    str = new SimpleDateFormat("yyyyMMdd").format((java.util.Date) value);
+                    str = new SimpleDateFormat("yyyyMMdd", java.util.Locale.ROOT).format((java.util.Date) value);
                 } else {
                     // Accept yyyyMMdd or yyyy-MM-dd strings; reject the rest
                     String text = value.toString().trim();
@@ -400,7 +445,7 @@ public class DbfWriter implements Closeable {
                 if (value instanceof Boolean) {
                     bool = (Boolean) value;
                 } else if (value instanceof String) {
-                    String s = ((String) value).toUpperCase();
+                    String s = ((String) value).toUpperCase(java.util.Locale.ROOT);
                     bool = s.equals("Y") || s.equals("T") || s.equals("TRUE");
                 }
                 // 'T'/'F' is what Clipper, Harbour, dBASE and FoxPro write.
@@ -440,18 +485,14 @@ public class DbfWriter implements Closeable {
                 return spaces(field.getLength());
                 
             default:
-                str = value.toString();
-                if (str.length() > field.getLength()) {
-                    str = str.substring(0, field.getLength());
-                }
-                return padRight(str.getBytes(charset), field.getLength());
+                return encodeText(value.toString(), field);
         }
     }
     
     private byte[] writeMemo(String text, DbfField field) throws IOException {
         int blockNumber = memoFile.writeMemo(text);
         // dBASE stores the block number as right-aligned ASCII digits
-        String blockText = String.format("%" + field.getLength() + "d", blockNumber);
+        String blockText = String.format(java.util.Locale.ROOT, "%" + field.getLength() + "d", blockNumber);
         return blockText.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
     }
     

@@ -8,6 +8,7 @@ import java.sql.BatchUpdateException;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLWarning;
 import java.sql.Statement;
 import java.util.ArrayList;
@@ -21,9 +22,12 @@ import com.dbf.jdbc.dml.InsertExecutor;
 import com.dbf.jdbc.dml.UpdateExecutor;
 import com.dbf.jdbc.engine.QueryPlanner;
 import com.dbf.jdbc.engine.operator.MaterializedRowStream;
+import com.dbf.jdbc.error.SQLExceptionFactory;
+import com.dbf.jdbc.sql.JdbcEscapes;
 import com.dbf.jdbc.sql.ast.SelectNode;
 import com.dbf.jdbc.sql.parser.Parser;
 import com.dbf.jdbc.storage.DbfReader;
+import com.dbf.jdbc.storage.ScanGuard;
 
 /**
  * JDBC {@link Statement} over a folder of DBF tables.
@@ -45,6 +49,9 @@ public class DBFStatement implements Statement, StatementContext {
     protected int fetchSize = 100;
     protected int maxRows = 0;
     protected int queryTimeout = 0;
+    private boolean escapeProcessing = true;
+    private boolean closeOnCompletion = false;
+    private final ScanGuard guard = new ScanGuard();
     protected SQLWarning warnings = null;
     /** RECNOs of rows inserted by the most recent INSERT (or batch). */
     protected final List<Integer> lastGeneratedKeys = new ArrayList<>();
@@ -85,6 +92,11 @@ public class DBFStatement implements Statement, StatementContext {
         return lastGeneratedKeys;
     }
 
+    @Override
+    public ScanGuard scanGuard() {
+        return guard;
+    }
+
     /** Appends a warning to this statement's warning chain. */
     @Override
     public void addWarning(SQLWarning w) {
@@ -99,11 +111,9 @@ public class DBFStatement implements Statement, StatementContext {
 
     @Override
     public ResultSet executeQuery(String sql) throws SQLException {
-        checkClosed();
-        closeCurrentResultSet();
-        currentUpdateCount = -1;
+        begin(sql);
         try {
-            SelectNode selectNode = new Parser(new StringReader(sql)).parseSelect();
+            SelectNode selectNode = new Parser(new StringReader(translate(sql)), connection.isMatchJet()).parseSelect();
 
             // Open the base table. A derived-table FROM (subquery) has no base table
             // of its own -- its readers are opened inside the pipeline.
@@ -111,6 +121,8 @@ public class DBFStatement implements Statement, StatementContext {
             DbfReader reader = null;
             if (tableName != null) {
                 reader = new DbfReader(connection.getPath() + "/" + tableName + ".dbf", charset());
+                reader.setMatchJet(connection.isMatchJet());
+                reader.setGuard(guard);
             }
             try {
                 currentResultSet = new QueryPlanner(this).buildResultSet(reader, selectNode);
@@ -125,6 +137,7 @@ public class DBFStatement implements Statement, StatementContext {
                 throw e;
             }
 
+            currentResultSet.setOwner(this, guard, selectNode.isDistinct());
             currentResultSet.setFetchSize(fetchSize);
             // SQL row limit (TOP n / LIMIT n), honouring a tighter setMaxRows() cap
             int limit = selectNode.getLimit();
@@ -136,16 +149,57 @@ public class DBFStatement implements Statement, StatementContext {
             }
             return currentResultSet;
         } catch (IOException e) {
-            throw new SQLException("Error executing query: " + e.getMessage(), e);
+            throw SQLExceptionFactory.writeError("Query", e);
         } catch (Parser.ParseException e) {
             throw new SQLException("SQL parse error: " + e.getMessage(), "42000", e);
+        } catch (RuntimeException | StackOverflowError e) {
+            throw SQLExceptionFactory.internal(e);
+        }
+    }
+
+    /** Common start of every execution: closes the previous results and resets cancel/timeout. */
+    private void begin(String sql) throws SQLException {
+        checkClosed();
+        if (sql == null) {
+            throw new SQLException("SQL must not be null", "HY009");
+        }
+        boolean keepOpen = closeOnCompletion; // re-executing is not completion
+        closeOnCompletion = false;
+        try {
+            closeCurrentResultSet();
+        } finally {
+            closeOnCompletion = keepOpen;
+        }
+        clearWarnings();
+        currentUpdateCount = -1;
+        guard.start(queryTimeout);
+    }
+
+    private String translate(String sql) throws SQLException {
+        return escapeProcessing ? JdbcEscapes.translate(sql) : sql;
+    }
+
+    /** Called by the result set when it closes. */
+    void resultSetClosed(DBFResultSet closedResult) throws SQLException {
+        if (closeOnCompletion && closedResult == currentResultSet) {
+            close();
         }
     }
 
     @Override
     public int executeUpdate(String sql) throws SQLException {
-        checkClosed();
+        begin(sql);
         lastGeneratedKeys.clear();
+        try {
+            int count = dispatchUpdate(translate(sql));
+            currentUpdateCount = count;
+            return count;
+        } catch (RuntimeException | StackOverflowError e) {
+            throw SQLExceptionFactory.internal(e);
+        }
+    }
+
+    private int dispatchUpdate(String sql) throws SQLException {
         switch (leadingKeyword(sql)) {
             case "INSERT":
                 return new InsertExecutor(this).executeInsert(sql);
@@ -159,6 +213,8 @@ public class DBFStatement implements Statement, StatementContext {
                 return new DdlExecutor(this).executeDropTable(sql);
             case "ALTER":
                 return new DdlExecutor(this).executeAlterTable(sql);
+            case "SELECT":
+                throw new SQLException("executeUpdate cannot run a SELECT; use executeQuery", "07005");
             default:
                 throw new SQLException("Unsupported SQL statement: " + sql, "42000");
         }
@@ -181,12 +237,11 @@ public class DBFStatement implements Statement, StatementContext {
     @Override
     public boolean execute(String sql) throws SQLException {
         checkClosed();
-        if ("SELECT".equals(leadingKeyword(sql))) {
+        if (sql != null && "SELECT".equals(leadingKeyword(sql))) {
             executeQuery(sql);
             return true;
         }
-        closeCurrentResultSet();
-        currentUpdateCount = executeUpdate(sql);
+        executeUpdate(sql);
         return false;
     }
 
@@ -204,6 +259,7 @@ public class DBFStatement implements Statement, StatementContext {
 
     @Override
     public boolean getMoreResults() throws SQLException {
+        checkClosed();
         closeCurrentResultSet();
         currentUpdateCount = -1;
         return false;
@@ -211,6 +267,13 @@ public class DBFStatement implements Statement, StatementContext {
 
     @Override
     public boolean getMoreResults(int current) throws SQLException {
+        checkClosed();
+        if (current == KEEP_CURRENT_RESULT) {
+            throw new SQLFeatureNotSupportedException("Only one open result per statement is supported");
+        }
+        if (current != CLOSE_CURRENT_RESULT && current != CLOSE_ALL_RESULTS) {
+            throw new SQLException("Invalid argument: " + current, "HY024");
+        }
         return getMoreResults();
     }
 
@@ -219,6 +282,9 @@ public class DBFStatement implements Statement, StatementContext {
     @Override
     public void addBatch(String sql) throws SQLException {
         checkClosed();
+        if (sql == null) {
+            throw new SQLException("SQL must not be null", "HY009");
+        }
         batchCommands.add(sql);
     }
 
@@ -310,7 +376,7 @@ public class DBFStatement implements Statement, StatementContext {
 
     @Override
     public void setFetchSize(int rows) throws SQLException {
-        if (rows < 0) throw new SQLException("Fetch size cannot be negative");
+        if (rows < 0) throw new SQLException("Fetch size cannot be negative", "HY024");
         this.fetchSize = rows;
         if (currentResultSet != null) {
             currentResultSet.setFetchSize(rows);
@@ -344,7 +410,7 @@ public class DBFStatement implements Statement, StatementContext {
 
     @Override
     public void setMaxRows(int max) throws SQLException {
-        if (max < 0) throw new SQLException("Max rows cannot be negative");
+        if (max < 0) throw new SQLException("Max rows cannot be negative", "HY024");
         this.maxRows = max;
     }
 
@@ -353,10 +419,15 @@ public class DBFStatement implements Statement, StatementContext {
         return maxRows;
     }
 
-    /** Accepted and reported back; statements are not interrupted by a timer. */
+    /**
+     * Seconds a statement may spend scanning tables (0 = no limit). For a streamed query the
+     * limit applies to executeQuery() and then to each next(), not to the time the
+     * application spends between rows.
+     */
     @Override
     public void setQueryTimeout(int seconds) throws SQLException {
-        if (seconds < 0) throw new SQLException("Query timeout cannot be negative");
+        checkClosed();
+        if (seconds < 0) throw new SQLException("Query timeout cannot be negative", "HY024");
         this.queryTimeout = seconds;
     }
 
@@ -381,10 +452,11 @@ public class DBFStatement implements Statement, StatementContext {
         // positioned UPDATE/DELETE is not supported
     }
 
-    /** JDBC escape syntax is not processed; the setting is ignored. */
+    /** On by default: {d '...'}, {ts '...'}, {fn ...} and {oj ...} are translated. */
     @Override
     public void setEscapeProcessing(boolean enable) throws SQLException {
-        // no escape processing
+        checkClosed();
+        escapeProcessing = enable;
     }
 
     @Override
@@ -394,6 +466,7 @@ public class DBFStatement implements Statement, StatementContext {
 
     @Override
     public void setMaxFieldSize(int max) throws SQLException {
+        if (max < 0) throw new SQLException("Max field size cannot be negative", "HY024");
         // no field size limit is applied
     }
 
@@ -419,12 +492,14 @@ public class DBFStatement implements Statement, StatementContext {
 
     @Override
     public void closeOnCompletion() throws SQLException {
-        // not supported: the statement stays open after its result set closes
+        checkClosed();
+        closeOnCompletion = true;
     }
 
     @Override
     public boolean isCloseOnCompletion() throws SQLException {
-        return false;
+        checkClosed();
+        return closeOnCompletion;
     }
 
     @Override
@@ -456,22 +531,70 @@ public class DBFStatement implements Statement, StatementContext {
         return closed;
     }
 
-    /** Queries run synchronously in the calling thread, so there is nothing to cancel. */
+    /**
+     * Stops the running query, or the search phase of a running UPDATE/DELETE, from another
+     * thread; it fails with SQLState HY008. Once records are being changed the statement finishes.
+     */
     @Override
     public void cancel() throws SQLException {
         checkClosed();
+        guard.cancel();
+    }
+
+    // ==================== large counts (tables hold at most 2^31-1 records) ====================
+
+    @Override
+    public long getLargeUpdateCount() throws SQLException {
+        return getUpdateCount();
+    }
+
+    @Override
+    public void setLargeMaxRows(long max) throws SQLException {
+        // a table cannot hold more than Integer.MAX_VALUE records, so a larger cap means "no cap"
+        setMaxRows(max > Integer.MAX_VALUE ? 0 : (int) Math.max(max, -1));
+    }
+
+    @Override
+    public long getLargeMaxRows() throws SQLException {
+        return getMaxRows();
+    }
+
+    @Override
+    public long[] executeLargeBatch() throws SQLException {
+        return Arrays.stream(executeBatch()).asLongStream().toArray();
+    }
+
+    @Override
+    public long executeLargeUpdate(String sql) throws SQLException {
+        return executeUpdate(sql);
+    }
+
+    @Override
+    public long executeLargeUpdate(String sql, int autoGeneratedKeys) throws SQLException {
+        return executeUpdate(sql);
+    }
+
+    @Override
+    public long executeLargeUpdate(String sql, int[] columnIndexes) throws SQLException {
+        return executeUpdate(sql);
+    }
+
+    @Override
+    public long executeLargeUpdate(String sql, String[] columnNames) throws SQLException {
+        return executeUpdate(sql);
     }
 
     protected void checkClosed() throws SQLException {
         if (closed) {
-            throw new SQLException("Statement is closed");
+            throw new SQLException("Statement is closed", "HY010");
         }
     }
 
     protected void closeCurrentResultSet() throws SQLException {
-        if (currentResultSet != null) {
-            currentResultSet.close();
-            currentResultSet = null;
+        DBFResultSet open = currentResultSet;
+        currentResultSet = null;
+        if (open != null) {
+            open.close();
         }
     }
 }

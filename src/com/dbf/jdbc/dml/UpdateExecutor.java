@@ -14,8 +14,6 @@ import com.dbf.jdbc.error.SQLExceptionFactory;
 import com.dbf.jdbc.lock.WriteLock;
 import com.dbf.jdbc.sql.ast.ExpressionNode;
 import com.dbf.jdbc.sql.parser.Parser;
-import com.dbf.jdbc.sql.parser.Token;
-import com.dbf.jdbc.sql.parser.TokenType;
 import com.dbf.jdbc.storage.DbfField;
 import com.dbf.jdbc.storage.DbfFormat;
 import com.dbf.jdbc.storage.DbfReader;
@@ -102,20 +100,33 @@ public class UpdateExecutor extends DmlSupport {
     /**
      * Parses an UPDATE SET right-hand side into an expression. It may be a
      * literal ({@code 0}, {@code 'x'}, {@code null}), a column ({@code O_BAL}),
-     * or arithmetic over columns ({@code O_BAL + DD_DEBIT - DD_CREDIT}). Falls
-     * back to a plain literal value if it can't be parsed as an expression.
+     * or arithmetic and functions over columns ({@code O_BAL + DD_DEBIT - DD_CREDIT}).
      */
-    static ExpressionNode parseSetExpression(String rhs)
+    static ExpressionNode parseSetExpression(String rhs, boolean matchJet)
             throws SQLException {
         try {
-            return new Parser(new StringReader(rhs)).parseExpression();
-        } catch (IOException | Parser.ParseException | RuntimeException e) {
-            Object v = parseValue(rhs);
-            return v == null
-                ? new ExpressionNode(
-                    new Token(TokenType.NULL, null, 0, 0))
-                : new ExpressionNode(v);
+            return new Parser(new StringReader(rhs), matchJet).parseCompleteExpression();
+        } catch (IOException | Parser.ParseException e) {
+            // storing the unparsed text as a value would corrupt the row silently
+            throw new SQLException("Invalid SET value: " + rhs + " (" + e.getMessage() + ")", "42000", e);
         }
+    }
+
+    /**
+     * SET target column, accepting a qualifier naming the updated table
+     * ({@code UPDATE SALES SET SALES.V_TYPE='LC'}), as MS Jet does. A qualifier
+     * naming any other table is left in place so it is reported as unknown.
+     */
+    static String stripTableQualifier(String target, String tableName) {
+        String t = target.trim();
+        int dot = t.lastIndexOf('.');
+        if (dot > 0) {
+            String qualifier = DBFConnection.normalizeTableName(t.substring(0, dot).trim());
+            if (qualifier.equalsIgnoreCase(tableName)) {
+                return unquoteIdentifier(t.substring(dot + 1).trim());
+            }
+        }
+        return unquoteIdentifier(t);
     }
 
     public int executeUpdateStatement(String sql) throws SQLException {
@@ -131,7 +142,7 @@ public class UpdateExecutor extends DmlSupport {
             // Parse SET assignments. Each right-hand side is a full expression
             // so a column can be set from other columns, e.g.
             // SET P_OB = O_BAL, P_CL = O_BAL + DD_DEBIT - DD_CREDIT.
-            List<String> assignments = splitCsvRespectingQuotes(setClause);
+            List<String> assignments = splitTopLevel(setClause);
             String[] setColumns = new String[assignments.size()];
             ExpressionNode[] setExprs =
                 new ExpressionNode[assignments.size()];
@@ -141,13 +152,15 @@ public class UpdateExecutor extends DmlSupport {
                 if (eq < 0) {
                     throw new SQLException("Malformed SET assignment: " + assignments.get(i));
                 }
-                setColumns[i] = unquoteIdentifier(assignments.get(i).substring(0, eq).trim());
-                setExprs[i] = parseSetExpression(assignments.get(i).substring(eq + 1).trim());
+                setColumns[i] = stripTableQualifier(
+                    assignments.get(i).substring(0, eq).trim(), tableName);
+                setExprs[i] = parseSetExpression(
+                    assignments.get(i).substring(eq + 1).trim(), connection.isMatchJet());
             }
 
             String filePath = connection.getPath() + "/" + tableName + ".dbf";
             ExpressionNode whereExpr = parseDmlWhere(whereClause);
-            try (DbfReader reader = new DbfReader(filePath, getCharset())) {
+            try (DbfReader reader = openReader(filePath)) {
                 List<DbfField> fields = reader.getHeader().getFields();
                 int[] setIdx = new int[setColumns.length];
                 for (int i = 0; i < setColumns.length; i++) {
@@ -194,6 +207,23 @@ public class UpdateExecutor extends DmlSupport {
                     connection.beginRecordWrite(tableName, toIntArray(candidates));
                 try {
                     try (DbfWriter writer = new DbfWriter(filePath, getCharset())) {
+                        // All or nothing: evaluate every row and check that each new value
+                        // fits before the first byte is written. The records are locked,
+                        // so the second pass sees the same data.
+                        for (int recno : candidates.size() > 1 ? candidates
+                                : java.util.Collections.<Integer>emptyList()) {
+                            byte[] original = writer.readRecord(recno);
+                            if (original == null || original[0] == DbfFormat.RECORD_DELETED) {
+                                continue;
+                            }
+                            Object[] row = reader.decodeRecord(original, rowMask);
+                            if (filter != null && !filter.matches(row, recno)) {
+                                continue;
+                            }
+                            for (int i = 0; i < setIdx.length; i++) {
+                                writer.checkValue(setIdx[i], setEval.evaluate(setExprs[i], row));
+                            }
+                        }
                         for (int recno : candidates) {
                             // Phase 3: re-read under the lock (it may have changed
                             // since phase 1) and re-check the WHERE.
@@ -215,11 +245,12 @@ public class UpdateExecutor extends DmlSupport {
                             byte[] updated = writer.encodeFields(original, setIdx, newVals);
                             affected++;
                             if (!java.util.Arrays.equals(updated, original)) {
+                                connection.captureOriginal(tableName, recno, original);
                                 writer.writeRecord(recno, updated);
                                 changedRecnos.add((long) recno);
-                                connection.captureOriginal(tableName, recno, original);
                             }
                         }
+                        reportLossyValues(writer);
                     }
                     maintainIndexesAfterUpdate(tableName, changedRecnos);
                     return affected;

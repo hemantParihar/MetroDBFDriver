@@ -36,7 +36,7 @@ public class RecnoListScanOperator implements RowStream, FieldAwareStream {
         this.columnTypes = new int[sourceFields.size()];
         for (int i = 0; i < sourceFields.size(); i++) {
             String name = sourceFields.get(i).getName();
-            columnNames[i] = qualifier != null ? qualifier.toUpperCase() + "." + name : name;
+            columnNames[i] = qualifier != null ? qualifier.toUpperCase(java.util.Locale.ROOT) + "." + name : name;
             columnTypes[i] = DbfType.sqlType(sourceFields.get(i).getType());
         }
     }
@@ -63,6 +63,11 @@ public class RecnoListScanOperator implements RowStream, FieldAwareStream {
     @Override
     public List<DbfField> getFields() {
         return sourceFields;
+    }
+
+    @Override
+    public int currentRecno() {
+        return reader.getCurrentRecord() + 1;
     }
 
     @Override

@@ -59,24 +59,14 @@ public class MemoFile {
             this.type = MemoType.FPT;
             this.file = new RandomAccessFile(fptFile, mode);
             // FPT header is big-endian; block size is at offset 6-7
-            int size = 0;
-            if (this.file.length() >= 8) {
-                this.file.seek(6);
-                size = this.file.readUnsignedShort();
-            }
+            int size = readHeaderShort(this.file, 6);
             this.blockSize = size > 0 ? size : FPT_DEFAULT_BLOCK_SIZE;
         } else if (dbtFile.exists()) {
             this.type = MemoType.DBT;
             this.file = new RandomAccessFile(dbtFile, mode);
             // dBASE IV stores the block size at offset 20 (little-endian);
             // dBASE III leaves it zero, meaning 512
-            int size = 0;
-            if (this.file.length() >= 22) {
-                this.file.seek(20);
-                int lo = this.file.read();
-                int hi = this.file.read();
-                size = (lo & 0xFF) | ((hi & 0xFF) << 8);
-            }
+            int size = Short.toUnsignedInt(Short.reverseBytes((short) readHeaderShort(this.file, 20)));
             this.blockSize = size >= 16 ? size : DBT_DEFAULT_BLOCK_SIZE;
         } else if (writable) {
             // Create an empty dBASE III .DBT
@@ -94,12 +84,26 @@ public class MemoFile {
         }
     }
 
+    /** Big-endian 16-bit header value (0 if the file is shorter); closes the file if reading fails. */
+    private static int readHeaderShort(RandomAccessFile f, int position) throws IOException {
+        try {
+            if (f.length() < position + 2) {
+                return 0;
+            }
+            f.seek(position);
+            return f.readUnsignedShort();
+        } catch (IOException e) {
+            f.close();
+            throw e;
+        }
+    }
+
     /** Reads the memo text starting at the given block, or null for block 0. */
     public String readMemo(int blockNumber) throws IOException {
         if (blockNumber <= 0 || file == null) return null;
 
         long offset = (long) blockNumber * blockSize;
-        if (offset >= file.length()) {
+        if (offset + 8 > file.length() && (type == MemoType.FPT || offset + 4 > file.length())) {
             return "";
         }
         file.seek(offset);
@@ -120,6 +124,7 @@ public class MemoFile {
         // DBT: distinguish dBASE IV blocks by their magic number
         int first = file.readInt();
         if (first == DBASE4_BLOCK_MAGIC) {
+            if (offset + 8 > file.length()) return "";
             // dBASE IV: little-endian length that includes this 8-byte header
             int lengthWithHeader = Integer.reverseBytes(file.readInt());
             int length = lengthWithHeader - 8;
@@ -166,7 +171,46 @@ public class MemoFile {
             throw new IOException("Memo file not available for writing");
         }
 
-        byte[] textBytes = text.getBytes(charset);
+        // Two writers holding locks on different records may add memos at the same time.
+        // Reading and advancing the next-free-block pointer must be one step, or both get
+        // the same block and one memo overwrites the other. Same lock as Harbour's DBFFPT
+        // driver (hb_fptFileLockEx: byte 0, length 1), so its programs are excluded too.
+        java.nio.channels.FileLock lock = lockAllocation();
+        try {
+            return appendMemo(text.getBytes(charset));
+        } finally {
+            lock.release();
+        }
+    }
+
+    private static final long LOCK_TIMEOUT_MS = 10_000;
+
+    private java.nio.channels.FileLock lockAllocation() throws IOException {
+        long deadline = System.nanoTime() + LOCK_TIMEOUT_MS * 1_000_000L;
+        while (true) {
+            java.nio.channels.FileLock lock = null;
+            try {
+                lock = file.getChannel().tryLock(0, 1, false);
+            } catch (java.nio.channels.OverlappingFileLockException heldInThisJvm) {
+                // busy: another connection of this program is adding a memo
+            }
+            if (lock != null) {
+                return lock;
+            }
+            if (System.nanoTime() - deadline >= 0) {
+                throw new com.dbf.jdbc.lock.LockTimeoutException("Lock timeout after "
+                    + LOCK_TIMEOUT_MS + " ms on the memo file: another program is writing to it");
+            }
+            try {
+                Thread.sleep(2);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new java.io.InterruptedIOException("Interrupted while waiting for the memo file");
+            }
+        }
+    }
+
+    private int appendMemo(byte[] textBytes) throws IOException {
         int blockIndex = readNextFreeBlock();
         if (blockIndex < 1) {
             blockIndex = (int) Math.max(1, (file.length() + blockSize - 1) / blockSize);

@@ -114,7 +114,7 @@ In head-to-head benchmarks against the Microsoft dBASE ODBC driver (via the JDBC
 
 ## Getting started
 
-1. Add the driver jar (`dbf-jdbc-driver-1.2.0.jar`) to your classpath.
+1. Add the driver jar (`dbf-jdbc-driver-1.4.0.jar`) to your classpath.
 2. The driver auto-registers via `META-INF/services/java.sql.Driver`. (`Class.forName("com.dbf.jdbc.DBFDriver")` also works.)
 3. Connect to the **folder** that contains your `.dbf` files. Each `.dbf` is one table (the table name is the file name without extension, case-insensitive).
 
@@ -141,6 +141,7 @@ Options can also be passed via a `java.util.Properties` argument.
 | `charset` | `UTF-8` | Character set used to decode/encode text fields (e.g. `Cp437`, `Cp850`, `Cp1252`, `ISO-8859-1`). An unknown name is rejected at connect time. |
 | `lockScheme` | `clipper` | How writes lock: `clipper` (DBFNTX byte-range locks, coordinates with Clipper/Harbour apps), `clipper2` (ntxlock2 large-file offsets) or `sidecar` (private `.lck` file, driver-only). |
 | `lockTimeout` | `10000` | Milliseconds a write waits for a record/table locked by another program before failing with `SQLTimeoutException` (SQLState `HYT00`). `-1` = wait forever, `0` = don't wait. |
+| `matchJet` | `false` | `true` = text behaves as in the Microsoft dBase ODBC (Jet) driver: CHAR values without trailing spaces, comparisons ignore trailing spaces, `NOT IN` skips blank rows. `false` = values exactly as stored. |
 | `indexRead` | `off` | When `on`, eligible queries seek a matching `.NTX` index instead of scanning. |
 | `indexWrite` | `off` | When `on`, `INSERT`/`UPDATE`/`DELETE` keep matching `.NTX` indexes up to date. |
 | `index` | — | Shortcut: `index=on` enables index reads; `index=off` disables both. |
@@ -160,7 +161,7 @@ DriverManager.getConnection("jdbc:dbf:C:/data;indexRead=on;indexWrite=on");
 ### SELECT
 
 ```sql
-SELECT [TOP n] <select-list>
+SELECT [DISTINCT] [TOP n] <select-list>
 FROM   <table> [alias] [ {INNER|LEFT} JOIN <table> [alias] ON <a.col = b.col> ... ]
 [WHERE  <condition>]
 [GROUP BY <cols>]
@@ -171,7 +172,8 @@ FROM   <table> [alias] [ {INNER|LEFT} JOIN <table> [alias] ON <a.col = b.col> ..
 
 - `SELECT *`, qualified columns (`M.CUST_DESC`), expressions and constants (`0 AS x`, `'' AS y`, `null AS z`).
 - `RECNO()` pseudo-column (1-based record number).
-- `TOP n` (with optional `PERCENT`, treated as a row count) and `LIMIT n`.
+- `TOP n` and `LIMIT n` (`TOP n PERCENT` is rejected). `DISTINCT` works in the outer query, not in a derived table.
+- JDBC escapes: `{d '2025-04-01'}`, `{t ...}`, `{ts ...}`, `{fn UCASE(x)}`, `{oj ...}`.
 - `ORDER BY` on columns, expressions, or aggregate functions (incl. non-selected columns).
 - Joins must use a single equi-join condition in `ON` (put any extra conditions in `WHERE`).
 
@@ -246,7 +248,8 @@ CASE x WHEN v THEN r [WHEN ...] [ELSE e] END        -- simple
 - `LIKE` (`%`, `_`), `IN (...)`, `BETWEEN`, `IS [NOT] NULL`
 - String concatenation with `+` (when either side is non-numeric)
 - Date literals MS-Access style: `#2025-04-01#` or `#04/01/2025#`
-- String literals in single quotes: `'X'`
+- String literals in single quotes: `'X'`; write a quote inside as `''`. A backslash is an ordinary character (`'C:\DATA'`).
+- `TRUE` / `FALSE`
 
 ---
 
@@ -303,6 +306,9 @@ try (Statement st = conn.createStatement()) {
 - A **Type 4 (pure-Java) JDBC driver**: 100% Java, direct file access, no native code / ODBC / middleware.
 - `Driver`, `Connection`, `Statement`, `PreparedStatement`, `ResultSet`, `ResultSetMetaData`, `DatabaseMetaData`.
 - `getGeneratedKeys()` returns the new RECNO(s).
+- `Statement.cancel()` and `setQueryTimeout()` stop a running scan; `Connection.setReadOnly(true)` refuses writes.
+- Errors carry standard SQLStates: `42000` syntax, `42S02` missing table, `42S22` unknown column, `21S01` wrong number of values, `22018`/`22003`/`22007` bad number / out of range / bad date, `HYT00` timeout, `HY008` cancelled, `25006` read-only, `40000` rollback incomplete, `58030` file error.
+- Text cut to the field width, or characters the charset cannot store, are reported as a `SQLWarning` (`01004`).
 - Type mapping: DBF `C → CHAR`, `N/F → NUMERIC`, `D → DATE`, `L → BOOLEAN`, `M → LONGVARCHAR` (type name `MEMO`) — single source of truth in `com.dbf.jdbc.storage.DbfType`. Integer column values come back from `getObject()` as `java.lang.Integer` (decimals as `Double`), matching typical JDBC/Jet apps.
 - `jdbcCompliant()` returns `false` — this is a focused driver for xBase files, not a full SQL-92/JDBC-compliance implementation.
 
@@ -363,7 +369,9 @@ Free and open source under the **Apache License 2.0**.
 - Only **Clipper `.NTX`** indexes are supported (not `.CDX`/`.MDX`/`.NDX`).
 - Join `ON` must be a single equi-join (put extra conditions in `WHERE`).
 - Isolation is **read-uncommitted**; no savepoints.
-- `CREATE`/`DROP`/`ALTER` are not covered by the write lock.
+- `CREATE`/`DROP`/`ALTER` wait for other programs' locks but are not transactional (no rollback).
+- Result sets are forward-only and read-only.
+- Only `commit()` of a manual transaction forces data to disk (fsync); auto-commit writes rely on the operating system's cache.
 - Not implemented: window/OLAP functions, CTEs (`WITH`), `MERGE`, `POSITION(sub IN str)` infix form, `SUBSTRING(x FROM a FOR b)`, `OVERLAY`, `TRIM(LEADING/TRAILING ... FROM ...)`.
 
 ---
@@ -377,7 +385,7 @@ This is an Eclipse Java project. To build the jar from the command line:
 javac -d build/classes -encoding UTF-8 $(find src -name '*.java')
 
 # package
-jar --create --file dbf-jdbc-driver-1.2.0.jar -C build/classes .
+jar --create --file dbf-jdbc-driver-1.4.0.jar -C build/classes .
 ```
 
 The `META-INF/services/java.sql.Driver` service file registers the driver automatically.

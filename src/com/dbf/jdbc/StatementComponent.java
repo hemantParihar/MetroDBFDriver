@@ -25,6 +25,14 @@ public abstract class StatementComponent {
         return context.charset();
     }
 
+    /** Opens a table for querying, with the connection's {@code matchJet} setting applied. */
+    protected DbfReader openReader(String filePath) throws java.io.IOException {
+        DbfReader reader = new DbfReader(filePath, getCharset());
+        reader.setMatchJet(connection.isMatchJet());
+        reader.setGuard(context.scanGuard());
+        return reader;
+    }
+
     /** Appends a warning to the owning statement. */
     protected void addWarning(SQLWarning warning) {
         context.addWarning(warning);

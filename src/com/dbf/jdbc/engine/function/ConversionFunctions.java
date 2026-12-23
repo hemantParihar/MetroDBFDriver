@@ -9,7 +9,7 @@ import static com.dbf.jdbc.engine.function.FunctionArgs.str;
 import static com.dbf.jdbc.engine.function.FunctionArgs.toBoolean;
 import static com.dbf.jdbc.engine.function.FunctionArgs.toDate;
 import static com.dbf.jdbc.engine.function.FunctionArgs.toDouble;
-import static com.dbf.jdbc.engine.function.FunctionArgs.toLong;
+import static com.dbf.jdbc.engine.function.FunctionArgs.toInt;
 
 /** Type conversion functions: STR, VAL, TO_DATE, CAST. */
 final class ConversionFunctions {
@@ -25,7 +25,7 @@ final class ConversionFunctions {
             if (args.get(0) == null) return null;
             double d = toDouble(args.get(0));
             if (args.size() >= 3) {
-                return String.valueOf(round(d, (int) toLong(args.get(2))));
+                return String.valueOf(round(d, toInt(args.get(2))));
             }
             return String.valueOf((long) d);
         });

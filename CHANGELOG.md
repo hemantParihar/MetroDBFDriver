@@ -10,6 +10,97 @@ Release jars are always compiled with `--release 8` (they run on Java 8 to 25).
 
 ---
 
+## [1.4.0] - 2026-12-23
+
+Robustness release: a wrong statement now fails with an error and changes nothing, where earlier versions
+sometimes guessed. **Read "Behaviour changes" before upgrading.**
+
+### Fixed - could damage data
+- `DELETE`/`UPDATE` with a misspelt or empty WHERE (`WHERE ISNULL(TYPO)`, `WHERE NOT TYPO=1`, `WHERE `) changed
+  every row; `WHERE ID=1 ADN ID=2` ran as `WHERE ID=1`. All are errors now.
+- An `UPDATE` that failed halfway left the earlier rows changed. All rows are checked before the first write.
+- `SET NAME=TYPO` blanked the value; `INSERT` accepted fewer values than columns.
+- Text was cut in the middle of a multi-byte character (Hindi, UTF-8).
+- Two programs adding memos at the same time could get the same memo block (Harbour's memo lock is now taken).
+- A failed rollback is reported (`40000`) instead of ignored; `commit()` forces the data to disk.
+- A damaged `.dbf` header is reported and never written over.
+
+### Fixed - wrong results
+- `ORDER BY` a column that is not selected was not sorted.
+- `SELECT DISTINCT` was ignored.
+- `RECNO()` in sorted or computed selects was NULL.
+- Derived tables (`FROM (SELECT ...)`): `TOP n` was ignored, a WHERE on a column not selected returned no rows,
+  and `setMaxRows` cut the inner query.
+- `BigDecimal` values are read and written exactly; numbers such as 99999999999 no longer wrap in functions.
+
+### Added
+- `LEFT()`/`RIGHT()` in any expression, `TRUE`/`FALSE`, JDBC escapes (`{d}`, `{t}`, `{ts}`, `{fn}`, `{oj}`).
+- `cancel()`, `setQueryTimeout`, `setReadOnly`, `closeOnCompletion`, large update counts, warnings (`01004`)
+  for cut or unstorable text, `getObject(col, Class)`, Calendar variants, Blob/NClob.
+- Standard SQLStates throughout; `DatabaseMetaData.getTables/getColumns` return the columns JDBC specifies.
+- WHERE with thousands of AND/OR terms no longer depends on the thread's stack size.
+
+### Behaviour changes
+- An unknown column is an error (`42S22`), not NULL.
+- `getInt`/`getDate`/... on text that is not a number/date throws; blank still gives 0/NULL.
+- Backslash in a string literal is an ordinary character.
+- A decimal written to a whole-number column is rounded, not truncated.
+- `TOP n PERCENT`, unquoted text in `VALUES`, and unknown `lockScheme`/boolean option values are rejected.
+- Removed the unused internal class `result.RowMapper`.
+
+---
+
+## [1.3.0] - 2026-12-23
+
+### Added
+- Connection option `matchJet` (`jdbc:dbf:D:/data;matchJet=true`, or the `matchJet` property, or
+  `DBFConnection.setMatchJet`). Default `false`: nothing changes, values are returned and compared exactly
+  as stored. With `true`, text behaves as through the Microsoft dBase ODBC driver (Jet):
+  - CHAR values come back without their trailing pad spaces (`LEN(LF_NO)` = 1 for `E`); leading spaces stay.
+  - `=`, `<>`, `<`, `>`, `<=`, `>=`, `IN`, `BETWEEN` ignore trailing spaces; `LIKE` does not.
+  - `NOT IN` / `NOT LIKE` / `NOT (...)` leave out rows where the column is blank (NULL).
+  - An empty memo is NULL.
+  Applies to SELECT and to the WHERE / SET of UPDATE and DELETE. Index (.NTX) keys and stored bytes are not
+  affected.
+
+---
+
+## [1.2.3] - 2026-11-10
+
+### Reverted
+- The 1.2.2 change "text comparisons ignore trailing spaces" is removed. Comparisons are again exact
+  (space- and case-sensitive on the value as stored): a CHAR(10) field holding `E` + 9 spaces does not
+  equal `'E'`; use `TRIM(col) = 'E'`. The 1.2.1 fix (`UPDATE t SET t.col = ...`) is kept.
+- Background (measured on SG20 MASTER, Microsoft dBase ODBC driver): Jet does not compare padded
+  values specially - it returns CHAR fields with trailing spaces already removed (`LEN(LF_NO)` = 1,
+  `LF_NO & '|'` = `E|`), which is why `LF_NO = 'E'` matches there. This driver returns the field
+  exactly as stored (10 characters).
+
+---
+
+## [1.2.2] - 2026-10-26 (comparison change reverted in 1.2.3)
+
+### Fixed
+- Text comparisons now ignore TRAILING spaces, as the dBASE ODBC (Jet) engine does (SQL "pad space" rule
+  for CHAR). `WHERE UCASE(LF_NO) IN ('E','I1','K3')` against a CHAR(10) LF_NO matched 0 rows instead of
+  Jet's 4, and `<>` kept padded rows Jet excludes. Applies to `=`, `<>`, `<`, `>`, `<=`, `>=`, `IN` and
+  parameters. Leading spaces and letter case are still significant, exactly as in Jet. Verified against Jet
+  on SG20 MASTER (all probes equal); sales-register and TRAN/LOTE comparisons still identical to Jet.
+- Note: this replaces the earlier (June 2026) "space-sensitive" rule; queries that used `TRIM(col)=...`
+  still work unchanged.
+
+---
+
+## [1.2.1] - 2026-10-26
+
+### Fixed
+- `UPDATE SALES SET SALES.V_TYPE='LC', ...` failed with "Unknown column in SET: SALES.V_TYPE". A SET
+  target may now be qualified with the updated table's name (also `[SALES].[V_TYPE]`), as MS Jet allows;
+  a qualifier naming a different table is still rejected. Verified against Jet on a copy of jt26:
+  same update count, byte-identical SALES.DBF.
+
+---
+
 ## [1.2.0] - 2026-10-25
 
 ### PreparedStatement: real parameter binding

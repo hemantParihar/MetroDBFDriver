@@ -34,9 +34,19 @@ public class FieldDecoder {
     private final int[] dateKeys = new int[256];
     private final long[] dateMillis = new long[256];
 
+    private boolean trimTrailingSpaces = false;
+
     public FieldDecoder(Charset charset) {
         this.charset = charset;
         this.asciiDigits = isAsciiCompatible(charset);
+    }
+
+    /**
+     * {@code matchJet=true}: CHAR values lose their trailing pad spaces when read,
+     * as the Microsoft dBase driver (Jet) returns them. Leading spaces are kept.
+     */
+    void setTrimTrailingSpaces(boolean trim) {
+        this.trimTrailingSpaces = trim;
     }
 
     public Object decode(byte[] recordData, DbfField field) {
@@ -49,11 +59,18 @@ public class FieldDecoder {
 
         char type = field.getType();
 
-        // Character: return the bytes EXACTLY as stored (no trim); NULL only when
-        // wholly blank. Decoded straight from recordData -- no intermediate copy.
+        // Character: return the bytes EXACTLY as stored (no trim) unless the
+        // connection asked for Jet behaviour (matchJet); NULL only when wholly blank. Decoded straight from recordData -- no intermediate copy.
         if (type == 'C') {
             if (isBlank(recordData, offset, length)) {
                 return null;
+            }
+            if (trimTrailingSpaces) {
+                if (asciiDigits) {
+                    while (recordData[offset + length - 1] == ' ') length--; // not blank -> stops
+                } else {
+                    return new String(recordData, offset, length, charset).replaceAll(" +$", "");
+                }
             }
             return new String(recordData, offset, length, charset);
         }

@@ -172,7 +172,7 @@ public final class NtxIndexLock implements AutoCloseable {
         } catch (IOException e) {
             key = new File(ntxPath).getAbsolutePath();
         }
-        return STATES.computeIfAbsent(key.toUpperCase(), k -> new PathState());
+        return STATES.computeIfAbsent(key.toUpperCase(java.util.Locale.ROOT), k -> new PathState());
     }
 
     private static long deadline(long timeoutMs) {

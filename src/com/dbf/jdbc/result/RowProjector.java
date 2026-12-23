@@ -38,7 +38,7 @@ public class RowProjector {
                 selectedColumnIndexes.add(i);
                 columnNames.add(fields.get(i).getName());
                 columnLabels.add(fields.get(i).getName());
-                columnNameToIndex.put(fields.get(i).getName().toLowerCase(), i);
+                columnNameToIndex.put(fields.get(i).getName().toLowerCase(java.util.Locale.ROOT), i);
             }
             hasRecno = false;
             
@@ -48,7 +48,7 @@ public class RowProjector {
                 selectedColumnIndexes.add(i);
                 columnNames.add(fields.get(i).getName());
                 columnLabels.add(fields.get(i).getName());
-                columnNameToIndex.put(fields.get(i).getName().toLowerCase(), i);
+                columnNameToIndex.put(fields.get(i).getName().toLowerCase(java.util.Locale.ROOT), i);
             }
             hasRecno = false;
             
@@ -65,7 +65,7 @@ public class RowProjector {
                         String fieldName = fields.get(i).getName();
                         columnNames.add(fieldName);
                         columnLabels.add(fieldName);
-                        columnNameToIndex.putIfAbsent(fieldName.toLowerCase(), columnPosition);
+                        columnNameToIndex.putIfAbsent(fieldName.toLowerCase(java.util.Locale.ROOT), columnPosition);
                         columnPosition++;
                     }
 
@@ -76,7 +76,7 @@ public class RowProjector {
                     columnNames.add("RECNO");
                     String label = col.getAlias() != null ? col.getAlias() : "RECNO";
                     columnLabels.add(label);
-                    columnNameToIndex.put(label.toLowerCase(), columnPosition);
+                    columnNameToIndex.put(label.toLowerCase(java.util.Locale.ROOT), columnPosition);
                     hasRecno = true;
                     recnoColumnIndex = columnPosition;
                     columnPosition++;
@@ -91,7 +91,7 @@ public class RowProjector {
                     columnNames.add(fields.get(idx).getName());
                     String label = col.getAlias() != null ? col.getAlias() : fields.get(idx).getName();
                     columnLabels.add(label);
-                    columnNameToIndex.put(label.toLowerCase(), columnPosition);
+                    columnNameToIndex.put(label.toLowerCase(java.util.Locale.ROOT), columnPosition);
                     columnPosition++;
                 }
             }
@@ -154,7 +154,7 @@ public class RowProjector {
     }
     
     public int getColumnIndex(String columnLabel) {
-        Integer idx = columnNameToIndex.get(columnLabel.toLowerCase());
+        Integer idx = columnNameToIndex.get(columnLabel.toLowerCase(java.util.Locale.ROOT));
         return idx != null ? idx : -1;
     }
     

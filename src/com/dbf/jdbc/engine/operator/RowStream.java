@@ -15,6 +15,14 @@ public interface RowStream extends Closeable, AutoCloseable {
     Object[] next() throws IOException, SQLException;
     
     /**
+     * Record number (1-based) of the row last returned by {@link #next()}, or -1 when the rows
+     * do not come straight from one table (joins, sorted or grouped rows).
+     */
+    default int currentRecno() {
+        return -1;
+    }
+
+    /**
      * Get column names for this stream
      */
     String[] getColumnNames();

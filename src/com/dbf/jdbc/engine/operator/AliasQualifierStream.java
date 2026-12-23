@@ -26,7 +26,7 @@ public class AliasQualifierStream implements RowStream, FieldAwareStream {
         this.inner = inner;
         String[] in = inner.getColumnNames();
         this.columnNames = new String[in.length];
-        String prefix = (alias != null && !alias.isEmpty()) ? alias.toUpperCase() + "." : null;
+        String prefix = (alias != null && !alias.isEmpty()) ? alias.toUpperCase(java.util.Locale.ROOT) + "." : null;
         for (int i = 0; i < in.length; i++) {
             String name = in[i];
             int dot = name.lastIndexOf('.');

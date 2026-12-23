@@ -4,11 +4,13 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Map;
 
+import static com.dbf.jdbc.engine.function.FunctionArgs.length;
 import static com.dbf.jdbc.engine.function.FunctionArgs.pad;
 import static com.dbf.jdbc.engine.function.FunctionArgs.requireArgs;
 import static com.dbf.jdbc.engine.function.FunctionArgs.str;
 import static com.dbf.jdbc.engine.function.FunctionArgs.stripLeading;
 import static com.dbf.jdbc.engine.function.FunctionArgs.stripTrailing;
+import static com.dbf.jdbc.engine.function.FunctionArgs.toInt;
 import static com.dbf.jdbc.engine.function.FunctionArgs.toLong;
 
 /**
@@ -23,10 +25,10 @@ final class StringFunctions {
     }
 
     static void register(Map<String, SqlFunction> r) {
-        SqlFunction upper = (name, args) -> args.get(0) == null ? null : str(args.get(0)).toUpperCase();
+        SqlFunction upper = (name, args) -> args.get(0) == null ? null : str(args.get(0)).toUpperCase(java.util.Locale.ROOT);
         r.put("UPPER", upper);
         r.put("UCASE", upper);
-        SqlFunction lower = (name, args) -> args.get(0) == null ? null : str(args.get(0)).toLowerCase();
+        SqlFunction lower = (name, args) -> args.get(0) == null ? null : str(args.get(0)).toLowerCase(java.util.Locale.ROOT);
         r.put("LOWER", lower);
         r.put("LCASE", lower);
         SqlFunction trim = (name, args) -> args.get(0) == null ? null : str(args.get(0)).trim();
@@ -48,24 +50,24 @@ final class StringFunctions {
             requireArgs(name, args, 2);
             if (args.get(0) == null) return null;
             String s = str(args.get(0));
-            int n = (int) toLong(args.get(1));
+            int n = toInt(args.get(1));
             return s.substring(0, Math.max(0, Math.min(n, s.length())));
         });
         r.put("RIGHT", (name, args) -> {
             requireArgs(name, args, 2);
             if (args.get(0) == null) return null;
             String s = str(args.get(0));
-            int n = (int) toLong(args.get(1));
+            int n = toInt(args.get(1));
             n = Math.max(0, Math.min(n, s.length()));
             return s.substring(s.length() - n);
         });
         SqlFunction substr = (name, args) -> {
             if (args.get(0) == null) return null;
             String s = str(args.get(0));
-            int start = (int) toLong(args.get(1)); // 1-based
+            int start = toInt(args.get(1)); // 1-based
             int from = Math.max(0, start - 1);
             if (from >= s.length()) return "";
-            int length = args.size() >= 3 ? (int) toLong(args.get(2)) : s.length() - from;
+            int length = args.size() >= 3 ? toInt(args.get(2)) : s.length() - from;
             int to = Math.max(from, Math.min(s.length(), from + length));
             return s.substring(from, to);
         };
@@ -90,13 +92,14 @@ final class StringFunctions {
         r.put("REPEAT", (name, args) -> {
             requireArgs(name, args, 2);
             if (args.get(0) == null) return null;
-            int n = Math.max(0, (int) toLong(args.get(1)));
+            int n = length(toLong(args.get(1)));
+            length((long) n * str(args.get(0)).length());
             StringBuilder sb = new StringBuilder();
             for (int i = 0; i < n; i++) sb.append(str(args.get(0)));
             return sb.toString();
         });
         r.put("SPACE", (name, args) -> {
-            char[] sp = new char[Math.max(0, (int) toLong(args.get(0)))];
+            char[] sp = new char[length(toLong(args.get(0)))];
             Arrays.fill(sp, ' ');
             return new String(sp);
         });
@@ -108,7 +111,7 @@ final class StringFunctions {
             return s.isEmpty() ? 0L : (long) s.charAt(0);
         });
         SqlFunction chr = (name, args) -> args.get(0) == null ? null
-            : String.valueOf((char) (int) toLong(args.get(0)));
+            : String.valueOf((char) toInt(args.get(0)));
         r.put("CHR", chr);
         r.put("CHAR", chr);
         r.put("INITCAP", (name, args) -> {
@@ -131,7 +134,7 @@ final class StringFunctions {
             requireArgs(name, args, 2);
             String needle = str(args.get(0));
             String hay = str(args.get(1));
-            int start = args.size() >= 3 ? Math.max(0, (int) toLong(args.get(2)) - 1) : 0;
+            int start = args.size() >= 3 ? Math.max(0, toInt(args.get(2)) - 1) : 0;
             return (long) (hay.indexOf(needle, start) + 1);
         };
         r.put("LOCATE", locate);
@@ -147,7 +150,7 @@ final class StringFunctions {
         requireArgs(name, args, 2);
         if (args.get(0) == null) return null;
         String s = str(args.get(0));
-        int len = (int) toLong(args.get(1));
+        int len = length(toLong(args.get(1)));
         String padding = args.size() >= 3 ? str(args.get(2)) : " ";
         return pad(s, len, padding, left);
     }

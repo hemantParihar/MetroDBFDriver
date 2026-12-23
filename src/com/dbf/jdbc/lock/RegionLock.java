@@ -255,7 +255,7 @@ public final class RegionLock implements WriteLock {
     private static String tableName(String dbfPath) {
         String name = new File(dbfPath).getName();
         int dot = name.lastIndexOf('.');
-        return (dot > 0 ? name.substring(0, dot) : name).toUpperCase();
+        return (dot > 0 ? name.substring(0, dot) : name).toUpperCase(java.util.Locale.ROOT);
     }
 
     private static void releaseAll(RandomAccessFile raf, List<FileLock> held) {

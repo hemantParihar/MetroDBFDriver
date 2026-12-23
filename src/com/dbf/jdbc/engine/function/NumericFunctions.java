@@ -5,7 +5,7 @@ import java.util.Map;
 import static com.dbf.jdbc.engine.function.FunctionArgs.requireArgs;
 import static com.dbf.jdbc.engine.function.FunctionArgs.round;
 import static com.dbf.jdbc.engine.function.FunctionArgs.toDouble;
-import static com.dbf.jdbc.engine.function.FunctionArgs.toLong;
+import static com.dbf.jdbc.engine.function.FunctionArgs.toInt;
 
 /**
  * Numeric functions: ABS, ROUND, INT, MOD, CEIL/CEILING, FLOOR, POWER/POW, SQRT, EXP, LN, LOG,
@@ -20,7 +20,7 @@ final class NumericFunctions {
         r.put("ABS", (name, args) -> args.get(0) == null ? null : Math.abs(toDouble(args.get(0))));
         r.put("ROUND", (name, args) -> {
             requireArgs(name, args, 2);
-            return args.get(0) == null ? null : round(toDouble(args.get(0)), (int) toLong(args.get(1)));
+            return args.get(0) == null ? null : round(toDouble(args.get(0)), toInt(args.get(1)));
         });
         r.put("INT", (name, args) -> args.get(0) == null ? null : (long) toDouble(args.get(0)));
         r.put("MOD", (name, args) -> {
@@ -51,7 +51,7 @@ final class NumericFunctions {
         r.put("SIGN", (name, args) -> args.get(0) == null ? null : (long) Math.signum(toDouble(args.get(0))));
         SqlFunction trunc = (name, args) -> {
             if (args.get(0) == null) return null;
-            int dec = args.size() >= 2 ? (int) toLong(args.get(1)) : 0;
+            int dec = args.size() >= 2 ? toInt(args.get(1)) : 0;
             double factor = Math.pow(10, dec);
             double v = toDouble(args.get(0));
             return (v < 0 ? Math.ceil(v * factor) : Math.floor(v * factor)) / factor;

@@ -48,7 +48,7 @@ public enum LockScheme {
         if (value == null) {
             return CLIPPER;
         }
-        switch (value.trim().toLowerCase()) {
+        switch (value.trim().toLowerCase(java.util.Locale.ROOT)) {
             case "clipper":
             case "dbfntx":
             case "ntx":
@@ -62,7 +62,8 @@ public enum LockScheme {
             case "off":
                 return SIDECAR;
             default:
-                return CLIPPER;
+                throw new IllegalArgumentException("Unknown lockScheme '" + value
+                    + "' (use clipper, clipper2 or sidecar)");
         }
     }
 

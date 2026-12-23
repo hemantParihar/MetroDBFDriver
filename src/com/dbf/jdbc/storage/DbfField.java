@@ -66,6 +66,6 @@ public class DbfField {
 
 	@Override
     public String toString() {
-        return String.format("%s(%c,%d,%d)", name, type, length, decimalCount);
+        return String.format(java.util.Locale.ROOT, "%s(%c,%d,%d)", name, type, length, decimalCount);
     }
 }

@@ -32,7 +32,7 @@ public class RowExpressionEvaluator {
 
     public RowExpressionEvaluator(String[] columnNames) {
         for (int i = 0; i < columnNames.length; i++) {
-            String name = columnNames[i].toUpperCase();
+            String name = columnNames[i].toUpperCase(java.util.Locale.ROOT);
             qualified.put(name, i);
             int dot = name.lastIndexOf('.');
             String suffix = dot >= 0 ? name.substring(dot + 1) : name;
@@ -41,20 +41,22 @@ public class RowExpressionEvaluator {
         }
     }
 
+    private final java.util.Map<ExpressionNode, ExpressionNode[]> chains = new java.util.IdentityHashMap<>();
+
     /** Resolves a column reference to its row index, or -1 if not found. */
     public int columnIndex(String tableName, String columnName) {
         if (columnName == null) return -1;
         if (tableName != null) {
-            Integer idx = qualified.get((tableName + "." + columnName).toUpperCase());
+            Integer idx = qualified.get((tableName + "." + columnName).toUpperCase(java.util.Locale.ROOT));
             if (idx != null) return idx;
             // Single-table queries store columns unqualified; fall back to the
             // column-name suffix so "TRAN.DEBIT" still resolves to "DEBIT".
-            idx = bySuffix.get(columnName.toUpperCase());
+            idx = bySuffix.get(columnName.toUpperCase(java.util.Locale.ROOT));
             return idx != null ? idx : -1;
         }
-        Integer idx = qualified.get(columnName.toUpperCase());
+        Integer idx = qualified.get(columnName.toUpperCase(java.util.Locale.ROOT));
         if (idx != null) return idx;
-        idx = bySuffix.get(columnName.toUpperCase());
+        idx = bySuffix.get(columnName.toUpperCase(java.util.Locale.ROOT));
         return idx != null ? idx : -1;
     }
 
@@ -67,6 +69,29 @@ public class RowExpressionEvaluator {
         if (condition == null) return true;
         this.currentRecno = recno;
         return toBoolean(evaluate(condition, row));
+    }
+
+    /** The operands of a left-nested AND (or OR) chain, first one first; worked out once. */
+    private ExpressionNode[] chain(ExpressionNode node, TokenType type) {
+        ExpressionNode[] terms = chains.get(node);
+        if (terms == null) {
+            java.util.ArrayDeque<ExpressionNode> found = new java.util.ArrayDeque<>();
+            ExpressionNode n = node;
+            while (n.getType() == type && !n.isFunction() && !n.isLiteral() && !n.isColumn()
+                    && n.getLeft() != null && n.getRight() != null) {
+                found.addFirst(n.getRight());
+                n = n.getLeft();
+            }
+            found.addFirst(n);
+            terms = found.toArray(new ExpressionNode[0]);
+            chains.put(node, terms);
+        }
+        return terms;
+    }
+
+    /** Record number that RECNO() returns for the next evaluations (-1 if N/A). */
+    public void setRecno(int recno) {
+        this.currentRecno = recno;
     }
 
     public Object evaluate(ExpressionNode node, Object[] row) throws SQLException {
@@ -89,7 +114,12 @@ public class RowExpressionEvaluator {
         if (node.isColumn()) {
             if (node.isRecno()
                 || (node.getColumnName() != null && "RECNO".equalsIgnoreCase(node.getColumnName()))) {
-                return currentRecno > 0 ? (long) currentRecno : null;
+                if (currentRecno > 0) {
+                    return (long) currentRecno;
+                }
+                // sorted rows carry their record number as a hidden column
+                int hidden = columnIndex(null, "RECNO");
+                return hidden >= 0 && hidden < row.length ? row[hidden] : null;
             }
             // Resolve each column reference once per evaluator, not once per row
             // (the name lookup upper-cased strings on every evaluation).
@@ -97,6 +127,10 @@ public class RowExpressionEvaluator {
             int idx;
             if (cached == null) {
                 idx = columnIndex(node.getTableName(), node.getColumnName());
+                if (idx < 0) {
+                    throw new SQLException("Unknown column: " + (node.getTableName() == null ? ""
+                        : node.getTableName() + ".") + node.getColumnName(), "42S22");
+                }
                 resolved.put(node, idx);
             } else {
                 idx = cached;
@@ -107,16 +141,22 @@ public class RowExpressionEvaluator {
         TokenType type = node.getType();
         switch (type) {
             case AND:
-                return toBoolean(evaluate(node.getLeft(), row))
-                    && toBoolean(evaluate(node.getRight(), row));
-            case OR:
-                return toBoolean(evaluate(node.getLeft(), row))
-                    || toBoolean(evaluate(node.getRight(), row));
+            case OR: {
+                // a AND b AND c ... is walked in a loop: generated lists of thousands of
+                // terms must not depend on the size of the thread's stack
+                boolean stopAt = type == TokenType.OR;
+                for (ExpressionNode term : chain(node, type)) {
+                    if (toBoolean(evaluate(term, row)) == stopAt) {
+                        return stopAt;
+                    }
+                }
+                return !stopAt;
+            }
             case NOT:
                 return !toBoolean(evaluate(node.getLeft(), row));
             case EQ: case NE: case LT: case GT: case LE: case GE:
                 return compare(evaluate(node.getLeft(), row),
-                    evaluate(node.getRight(), row), type);
+                    evaluate(node.getRight(), row), type, node.isIgnoreTrailingSpaces());
             case LIKE: {
                 Object value = evaluate(node.getLeft(), row);
                 Object pattern = evaluate(node.getRight(), row);
@@ -210,7 +250,8 @@ public class RowExpressionEvaluator {
         }
     }
 
-    private boolean compare(Object left, Object right, TokenType op) {
+    private boolean compare(Object left, Object right, TokenType op,
+            boolean ignoreTrailingSpaces) {
         // SQL three-valued logic: any comparison with NULL is UNKNOWN, which a
         // WHERE clause treats as false -- so `col <> x`, `col = x`, `col < x`
         // etc. all EXCLUDE rows where col is NULL (matching MS Jet / the dBASE
@@ -248,6 +289,10 @@ public class RowExpressionEvaluator {
         // SQL for case- or padding-insensitive matches.
         String l = left.toString();
         String r = right.toString();
+        if (ignoreTrailingSpaces) { // matchJet=true
+            l = ExpressionNode.stripTrailingSpaces(l);
+            r = ExpressionNode.stripTrailingSpaces(r);
+        }
         switch (op) {
             case EQ: return l.equals(r);
             case NE: return !l.equals(r);

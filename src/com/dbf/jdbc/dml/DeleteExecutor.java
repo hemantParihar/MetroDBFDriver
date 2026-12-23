@@ -33,23 +33,17 @@ public class DeleteExecutor extends DmlSupport {
 
     public int executeDelete(String sql) throws SQLException {
         try {
-            // Parse DELETE FROM table WHERE condition
-            String upper = sql.toUpperCase();
-            int fromPos = upper.indexOf("FROM") + 4;
-            int wherePos = upper.indexOf("WHERE");
-            String tableName;
-            String whereClause = null;
-
-            if (wherePos > 0) {
-                tableName = DBFConnection.normalizeTableName(sql.substring(fromPos, wherePos).trim());
-                whereClause = sql.substring(wherePos + 5).trim();
-            } else {
-                tableName = DBFConnection.normalizeTableName(sql.substring(fromPos).trim());
-            }
+            // DELETE FROM table [WHERE condition]
+            int fromPos = expectKeyword(sql, skipWhitespace(sql, 0), "DELETE");
+            fromPos = expectKeyword(sql, skipWhitespace(sql, fromPos), "FROM");
+            int wherePos = findTopLevelWhere(sql, fromPos);
+            String whereClause = wherePos < 0 ? null : sql.substring(wherePos + 5);
+            String tableName = DBFConnection.normalizeTableName(
+                stripSemicolon(sql.substring(fromPos, wherePos < 0 ? sql.length() : wherePos)));
 
             String filePath = connection.getPath() + "/" + tableName + ".dbf";
             ExpressionNode whereExpr = parseDmlWhere(whereClause);
-            try (DbfReader reader = new DbfReader(filePath, getCharset())) {
+            try (DbfReader reader = openReader(filePath)) {
                 List<DbfField> fields = reader.getHeader().getFields();
                 FilterEngine filter = whereExpr == null ? null : new FilterEngine(whereExpr, fields);
                 boolean[] whereMask = dmlDecodeMask(fields, whereExpr);
@@ -85,9 +79,9 @@ public class DeleteExecutor extends DmlSupport {
                                 continue;
                             }
                             // Capture original bytes (incl. the deleted flag) for rollback.
+                            connection.captureOriginal(tableName, recno, original);
                             if (writer.deleteRecord(recno)) {
                                 affected++;
-                                connection.captureOriginal(tableName, recno, original);
                             }
                         }
                     }

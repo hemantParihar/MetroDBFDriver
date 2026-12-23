@@ -111,7 +111,7 @@ public final class QueryAnalysis {
                     ColumnNode col = (ColumnNode) item;
                     if (col.isStar()) return null;
                     if (col.isExpression()) collectColumns(col.getExpression(), refs);
-                    else if (col.getColumnName() != null) names.add(col.getColumnName().toUpperCase());
+                    else if (col.getColumnName() != null) names.add(col.getColumnName().toUpperCase(java.util.Locale.ROOT));
                 } else if (item instanceof AggregateNode) {
                     collectColumns(((AggregateNode) item).getArgument(), refs);
                 }
@@ -121,7 +121,7 @@ public final class QueryAnalysis {
             for (ColumnNode col : sel.getColumns()) {
                 if (col.isStar()) return null;
                 if (col.isExpression()) collectColumns(col.getExpression(), refs);
-                else if (col.getColumnName() != null) names.add(col.getColumnName().toUpperCase());
+                else if (col.getColumnName() != null) names.add(col.getColumnName().toUpperCase(java.util.Locale.ROOT));
             }
         }
         if (sel.getWhere() != null) collectColumns(sel.getWhere().getCondition(), refs);
@@ -138,12 +138,12 @@ public final class QueryAnalysis {
             for (OrderByNode.OrderItem oi : sel.getOrderBy().getItems()) {
                 if (oi.isAggregate()) collectColumns(oi.getAggregate().getArgument(), refs);
                 else if (oi.isExpression()) collectColumns(oi.getExpression(), refs);
-                else if (oi.getColumnName() != null) names.add(oi.getColumnName().toUpperCase());
+                else if (oi.getColumnName() != null) names.add(oi.getColumnName().toUpperCase(java.util.Locale.ROOT));
             }
         }
 
         for (ExpressionNode c : refs) {
-            if (c.getColumnName() != null) names.add(c.getColumnName().toUpperCase());
+            if (c.getColumnName() != null) names.add(c.getColumnName().toUpperCase(java.util.Locale.ROOT));
         }
         return names;
     }
@@ -161,7 +161,7 @@ public final class QueryAnalysis {
         List<DbfField> fields = reader.getHeader().getFields();
         boolean[] mask = new boolean[fields.size()];
         for (int i = 0; i < mask.length; i++) {
-            mask[i] = names.contains(fields.get(i).getName().toUpperCase());
+            mask[i] = names.contains(fields.get(i).getName().toUpperCase(java.util.Locale.ROOT));
         }
         return mask;
     }
@@ -188,7 +188,7 @@ public final class QueryAnalysis {
         String col = ref.getColumnName();
         // Exact qualified match first
         if (table != null) {
-            String want = (table + "." + col).toUpperCase();
+            String want = (table + "." + col).toUpperCase(java.util.Locale.ROOT);
             for (String c : columns) {
                 if (c.equalsIgnoreCase(want)) return c;
             }

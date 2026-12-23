@@ -1,7 +1,6 @@
 package com.dbf.jdbc.result;
 
 import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.net.URL;
 import java.sql.Array;
 import java.sql.Blob;
@@ -10,10 +9,12 @@ import java.sql.Date;
 import java.sql.NClob;
 import java.sql.Ref;
 import java.sql.RowId;
+import java.sql.SQLDataException;
 import java.sql.SQLXML;
 import java.sql.Time;
 import java.sql.Timestamp;
 import java.sql.Types;
+import java.util.Calendar;
 
 /**
  * Converts DBF field values to Java/ JDBC types
@@ -27,90 +28,76 @@ public class TypeConverter {
     public static boolean toBoolean(Object value) {
         if (value == null) return false;
         if (value instanceof Boolean) return (Boolean) value;
-        if (value instanceof Number) return ((Number) value).intValue() != 0;
-        String s = value.toString();
-        return s.equalsIgnoreCase("Y") || s.equalsIgnoreCase("T") || s.equalsIgnoreCase("TRUE");
+        if (value instanceof Number) return ((Number) value).doubleValue() != 0;
+        String s = value.toString().trim();
+        return s.equalsIgnoreCase("Y") || s.equalsIgnoreCase("T") || s.equalsIgnoreCase("TRUE")
+            || s.equals("1");
     }
-    
-    public static byte toByte(Object value) {
-        Number n = toNumber(value);
-        return n != null ? n.byteValue() : 0;
-    }
-    
-    public static short toShort(Object value) {
-        Number n = toNumber(value);
-        return n != null ? n.shortValue() : 0;
-    }
-    
-    public static int toInt(Object value) {
-        Number n = toNumber(value);
-        return n != null ? n.intValue() : 0;
-    }
-    
-    public static long toLong(Object value) {
-        Number n = toNumber(value);
-        return n != null ? n.longValue() : 0;
-    }
-    
-    public static float toFloat(Object value) {
-        Number n = toNumber(value);
-        return n != null ? n.floatValue() : 0;
-    }
-    
-    public static double toDouble(Object value) {
-        Number n = toNumber(value);
-        return n != null ? n.doubleValue() : 0;
-    }
-    
-    public static Number toNumber(Object value) {
+
+    /**
+     * Exact decimal value; NULL for NULL and blank text, 1/0 for a logical value.
+     *
+     * @throws SQLDataException SQLState 22018 if the value is not a number
+     */
+    public static BigDecimal toBigDecimal(Object value) throws SQLDataException {
         if (value == null) return null;
-        if (value instanceof Number) return (Number) value;
+        if (value instanceof BigDecimal) return (BigDecimal) value;
+        if (value instanceof Boolean) return (Boolean) value ? BigDecimal.ONE : BigDecimal.ZERO;
+        String s = value.toString().trim();
+        if (s.isEmpty()) return null;
         try {
-            String s = value.toString().trim();
-            if (s.isEmpty()) return null;
-            if (s.contains(".")) {
-                return Double.parseDouble(s);
-            }
-            return Long.parseLong(s);
+            BigDecimal n = new BigDecimal(s);
+            // a double prints as 5.0 or 1.0E10: no fraction means no decimals
+            return value instanceof Double && n.stripTrailingZeros().scale() <= 0
+                ? n.setScale(0) : n;
         } catch (NumberFormatException e) {
-            return null;
+            throw new SQLDataException("Not a number: '" + s + "'", "22018", e);
         }
     }
-    
-    public static BigDecimal toBigDecimal(Object value, int scale) {
-        Number n = toNumber(value);
-        if (n == null) return null;
-        BigDecimal bd = BigDecimal.valueOf(n.doubleValue());
-        return bd.setScale(scale, RoundingMode.HALF_UP);
-    }
-    
-    public static Date toDate(Object value) {
+
+    /**
+     * NULL for NULL and blank text.
+     *
+     * @throws SQLDataException SQLState 22007 if text is not a yyyy-mm-dd date or timestamp
+     */
+    public static Timestamp toTimestamp(Object value) throws SQLDataException {
         if (value == null) return null;
-        if (value instanceof Date) return (Date) value;
-        if (value instanceof java.util.Date) return new Date(((java.util.Date) value).getTime());
+        if (value instanceof Timestamp) return (Timestamp) value;
+        if (value instanceof java.util.Date) return new Timestamp(((java.util.Date) value).getTime());
+        String s = value.toString().trim();
+        if (s.isEmpty()) return null;
         try {
-            return Date.valueOf(value.toString());
+            return s.length() <= 10 ? new Timestamp(Date.valueOf(s).getTime()) : Timestamp.valueOf(s);
         } catch (IllegalArgumentException e) {
-            return null;
+            throw new SQLDataException("Not a date: '" + s + "'", "22007", e);
         }
     }
-    
-    public static Time toTime(Object value) {
-        Date date = toDate(value);
-        return date != null ? new Time(date.getTime()) : null;
+
+    public static Date toDate(Object value) throws SQLDataException {
+        if (value instanceof Date) return (Date) value;
+        Timestamp t = toTimestamp(value);
+        return t == null ? null : new Date(t.getTime());
     }
-    
-    public static Timestamp toTimestamp(Object value) {
-        Date date = toDate(value);
-        return date != null ? new Timestamp(date.getTime()) : null;
+
+    /** The instant at which {@code calendar}'s time zone shows the date and time {@code value} shows locally. */
+    public static long fromLocal(java.util.Date value, Calendar calendar) {
+        return shift(value, Calendar.getInstance(), (Calendar) calendar.clone());
     }
-    
-    public static byte[] toBytes(Object value) {
-        if (value == null) return null;
-        if (value instanceof byte[]) return (byte[]) value;
-        return value.toString().getBytes();
+
+    /** The local instant showing the date and time {@code value} has in {@code calendar}'s time zone. */
+    public static long toLocal(java.util.Date value, Calendar calendar) {
+        return shift(value, (Calendar) calendar.clone(), Calendar.getInstance());
     }
- // Add to TypeConverter.java
+
+    private static long shift(java.util.Date value, Calendar from, Calendar to) {
+        from.setTimeInMillis(value.getTime());
+        to.clear();
+        for (int field : new int[] { Calendar.ERA, Calendar.YEAR, Calendar.MONTH, Calendar.DAY_OF_MONTH,
+                Calendar.HOUR_OF_DAY, Calendar.MINUTE, Calendar.SECOND, Calendar.MILLISECOND }) {
+            to.set(field, from.get(field));
+        }
+        return to.getTimeInMillis();
+    }
 
     public static int guessSqlType(Object value) {
         if (value == null) return Types.NULL;

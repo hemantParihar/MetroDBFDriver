@@ -30,11 +30,16 @@ public class ExpressionFilterOperator implements RowStream, FieldAwareStream {
     public Object[] next() throws IOException, SQLException {
         Object[] row;
         while ((row = input.next()) != null) {
-            if (evaluator.matches(condition, row)) {
+            if (evaluator.matches(condition, row, input.currentRecno())) {
                 return row;
             }
         }
         return null;
+    }
+
+    @Override
+    public int currentRecno() {
+        return input.currentRecno();
     }
 
     @Override

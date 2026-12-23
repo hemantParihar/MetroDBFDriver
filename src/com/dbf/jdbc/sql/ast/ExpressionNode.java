@@ -27,11 +27,12 @@ public class ExpressionNode extends ASTNode {
     private ExpressionNode aggregateArg; // null for COUNT(*)
     private boolean star = false;        // COUNT(*)
     private boolean distinct = false;
+    private boolean ignoreTrailingSpaces = false;
 
     /** Marks this node as an aggregate call used within a larger expression. */
     public void setAggregate(String function, ExpressionNode arg, boolean star, boolean distinct) {
         this.aggregate = true;
-        this.aggregateFunction = function == null ? null : function.toUpperCase();
+        this.aggregateFunction = function == null ? null : function.toUpperCase(java.util.Locale.ROOT);
         this.aggregateArg = arg;
         this.star = star;
         this.distinct = distinct;
@@ -56,6 +57,25 @@ public class ExpressionNode extends ASTNode {
 
     public boolean isDistinct() {
         return distinct;
+    }
+
+    /**
+     * On a comparison node: trailing spaces of text operands are not significant
+     * ({@code 'E' = 'E  '}). Set by the parser for {@code matchJet=true} connections.
+     */
+    public void setIgnoreTrailingSpaces(boolean ignore) {
+        this.ignoreTrailingSpaces = ignore;
+    }
+
+    public boolean isIgnoreTrailingSpaces() {
+        return ignoreTrailingSpaces;
+    }
+
+    /** {@code s} without its trailing spaces (leading spaces kept). */
+    public static String stripTrailingSpaces(String s) {
+        int end = s.length();
+        while (end > 0 && s.charAt(end - 1) == ' ') end--;
+        return end == s.length() ? s : s.substring(0, end);
     }
 
     public void setFunction(String functionName, java.util.List<ExpressionNode> arguments) {

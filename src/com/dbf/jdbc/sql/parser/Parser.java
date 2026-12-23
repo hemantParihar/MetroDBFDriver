@@ -29,7 +29,15 @@ public class Parser {
     private int tokenIndex = 0;
     private final List<Token> tokens;
 
+    private final boolean matchJet;
+
     public Parser(Reader reader) throws IOException {
+        this(reader, false);
+    }
+
+    /** @param matchJet comparisons ignore trailing spaces, as Jet's do (connection option). */
+    public Parser(Reader reader, boolean matchJet) throws IOException {
+        this.matchJet = matchJet;
         Lexer lexer = new Lexer(reader);
         this.tokens = lexer.getAllTokens();
         this.currentToken = tokens.isEmpty()
@@ -92,8 +100,23 @@ public class Parser {
 
     public SelectNode parseSelect() throws ParseException {
         SelectNode select = parseSelectBody();
+        requireEnd();
+        return select;
+    }
 
-        // Allow a trailing semicolon (lexed as UNKNOWN), then require EOF
+    /**
+     * Parses an expression that must make up the whole input (a DML WHERE or SET value).
+     * Leftover text is an error: ignoring it would run {@code WHERE ID=1 ADN X=2} as
+     * {@code WHERE ID=1} and change rows the caller did not mean.
+     */
+    public ExpressionNode parseCompleteExpression() throws ParseException {
+        ExpressionNode expression = parseExpression();
+        requireEnd();
+        return expression;
+    }
+
+    /** Requires the end of the statement; a trailing semicolon (lexed as UNKNOWN) is allowed. */
+    private void requireEnd() throws ParseException {
         while (is(TokenType.UNKNOWN) && ";".equals(currentToken.getValue())) {
             advance();
         }
@@ -102,7 +125,6 @@ public class Parser {
                 + (currentToken.getValue() != null ? " ('" + currentToken.getValue() + "')" : "")
                 + " at line " + currentToken.getLine() + ", column " + currentToken.getColumn());
         }
-        return select;
     }
 
     /**
@@ -116,17 +138,24 @@ public class Parser {
         expect(TokenType.SELECT);
 
         // Optional row limit: SQL-Server / MS-Access style "TOP n" (with
-        // optional PERCENT, which we treat as a plain row count).
+        // PERCENT rejected: running it as a plain row count returned wrong rows).
         if (isIdent("top")) {
             advance();
             select.setLimit(parseLimitCount());
             if (isIdent("percent")) {
-                advance(); // accepted but treated as an absolute row count
+                throw new ParseException("TOP n PERCENT is not supported (use TOP n)");
             }
         }
-        // Tolerate (and ignore) DISTINCT/ALL right after SELECT/TOP
-        if (isIdent("distinct") || isIdent("all")) {
+        if (isIdent("distinct")) {
             advance();
+            select.setDistinct(true);
+        } else if (isIdent("all")) {
+            advance();
+        }
+        // MS Access order: SELECT DISTINCT TOP n ...
+        if (select.isDistinct() && isIdent("top")) {
+            advance();
+            select.setLimit(parseLimitCount());
         }
 
         parseSelectList(select);
@@ -197,7 +226,10 @@ public class Parser {
                 } else if (expr.isColumn()) {
                     // A bare column keeps the simple name-based ordering path;
                     // only real expressions/functions become expression keys.
-                    orderBy.addItem(new OrderByNode.OrderItem(expr.getColumnName(), ascending));
+                    OrderByNode.OrderItem item =
+                        new OrderByNode.OrderItem(expr.getColumnName(), ascending);
+                    item.setTableName(expr.getTableName());
+                    orderBy.addItem(item);
                 } else {
                     orderBy.addItem(new OrderByNode.OrderItem(expr, ascending));
                 }
@@ -581,8 +613,12 @@ public class Parser {
         if (is(TokenType.NOT)) {
             Token op = currentToken;
             advance();
+            ExpressionNode operand = parseNotExpression();
+            if (matchJet) {
+                return jetNot(operand);
+            }
             ExpressionNode node = new ExpressionNode(op);
-            node.setLeft(parseNotExpression());
+            node.setLeft(operand);
             return node;
         }
         return parsePredicate();
@@ -596,7 +632,7 @@ public class Parser {
             || t == TokenType.GT || t == TokenType.LE || t == TokenType.GE) {
             Token op = currentToken;
             advance();
-            ExpressionNode node = new ExpressionNode(op);
+            ExpressionNode node = comparison(op);
             node.setLeft(left);
             node.setRight(parseAdditive());
             return node;
@@ -615,10 +651,10 @@ public class Parser {
             expect(TokenType.AND);
             ExpressionNode high = parseAdditive();
 
-            ExpressionNode ge = new ExpressionNode(syntheticToken(TokenType.GE, ">="));
+            ExpressionNode ge = comparison(syntheticToken(TokenType.GE, ">="));
             ge.setLeft(left);
             ge.setRight(low);
-            ExpressionNode le = new ExpressionNode(syntheticToken(TokenType.LE, "<="));
+            ExpressionNode le = comparison(syntheticToken(TokenType.LE, "<="));
             le.setLeft(left);
             le.setRight(high);
             ExpressionNode and = new ExpressionNode(syntheticToken(TokenType.AND, "AND"));
@@ -641,7 +677,7 @@ public class Parser {
             expect(TokenType.LPAREN);
             ExpressionNode orChain = null;
             do {
-                ExpressionNode eq = new ExpressionNode(syntheticToken(TokenType.EQ, "="));
+                ExpressionNode eq = comparison(syntheticToken(TokenType.EQ, "="));
                 eq.setLeft(left);
                 eq.setRight(parseAdditive());
                 if (orChain == null) {
@@ -687,6 +723,55 @@ public class Parser {
 
     private ExpressionNode negate(ExpressionNode node, boolean negated) {
         if (!negated) return node;
+        if (matchJet) return jetNot(node);
+        return not(node);
+    }
+
+    /**
+     * NOT as Jet evaluates it: a comparison with a NULL (blank) value is UNKNOWN, and
+     * NOT UNKNOWN is still no match, so {@code x NOT IN ('A','B')} leaves out blank rows.
+     * Done by pushing the NOT down to the comparisons, which are false for NULL.
+     */
+    private ExpressionNode jetNot(ExpressionNode node) {
+        if (node.isFunction()) return not(node);
+        TokenType inverse;
+        switch (node.getType()) {
+            case NOT: return node.getLeft();
+            case AND:
+                return binary(TokenType.OR, "OR", jetNot(node.getLeft()), jetNot(node.getRight()));
+            case OR:
+                return binary(TokenType.AND, "AND", jetNot(node.getLeft()), jetNot(node.getRight()));
+            case LIKE:
+                return binary(TokenType.AND, "AND", not(node), binary(TokenType.AND, "AND",
+                    not(isNull(node.getLeft())), not(isNull(node.getRight()))));
+            case EQ: inverse = TokenType.NE; break;
+            case NE: inverse = TokenType.EQ; break;
+            case LT: inverse = TokenType.GE; break;
+            case GE: inverse = TokenType.LT; break;
+            case GT: inverse = TokenType.LE; break;
+            case LE: inverse = TokenType.GT; break;
+            default: return not(node);
+        }
+        ExpressionNode flipped = comparison(syntheticToken(inverse, inverse.name()));
+        flipped.setLeft(node.getLeft());
+        flipped.setRight(node.getRight());
+        return flipped;
+    }
+
+    private ExpressionNode binary(TokenType type, String text, ExpressionNode l, ExpressionNode r) {
+        ExpressionNode node = new ExpressionNode(syntheticToken(type, text));
+        node.setLeft(l);
+        node.setRight(r);
+        return node;
+    }
+
+    private ExpressionNode isNull(ExpressionNode operand) {
+        ExpressionNode call = new ExpressionNode(syntheticToken(TokenType.IDENTIFIER, "ISNULL"));
+        call.setFunction("ISNULL", new ArrayList<>(java.util.Collections.singletonList(operand)));
+        return call;
+    }
+
+    private ExpressionNode not(ExpressionNode node) {
         ExpressionNode not = new ExpressionNode(syntheticToken(TokenType.NOT, "NOT"));
         not.setLeft(node);
         return not;
@@ -753,8 +838,20 @@ public class Parser {
             return parseExtract();
         }
 
-        if (is(TokenType.IDENTIFIER)) {
-            Token first = currentToken;
+        // TRUE / FALSE literals (a qualified name or a call is still an identifier)
+        if ((isIdent("TRUE") || isIdent("FALSE"))
+                && peek(1).getType() != TokenType.DOT && peek(1).getType() != TokenType.LPAREN) {
+            ExpressionNode bool = new ExpressionNode((Object) Boolean.valueOf(isIdent("TRUE")));
+            advance();
+            return bool;
+        }
+
+        // LEFT( and RIGHT( are string functions; elsewhere the words are join keywords
+        boolean joinWordCall = (is(TokenType.LEFT) || is(TokenType.RIGHT))
+            && peek(1).getType() == TokenType.LPAREN;
+        if (is(TokenType.IDENTIFIER) || joinWordCall) {
+            Token first = joinWordCall
+                ? syntheticToken(TokenType.IDENTIFIER, currentToken.getType().name()) : currentToken;
             advance();
             // Scalar function call: name( arg {, arg} ) or name()
             if (is(TokenType.LPAREN)) {
@@ -768,7 +865,7 @@ public class Parser {
                 expect(TokenType.RPAREN);
                 ExpressionNode fn = new ExpressionNode(
                     syntheticToken(TokenType.IDENTIFIER, first.getValue()));
-                String upper = first.getValue().toUpperCase();
+                String upper = first.getValue().toUpperCase(java.util.Locale.ROOT);
                 // FIRST()/LAST() are MS Access/Jet AGGREGATES (the value from the
                 // first/last row of the group), not scalar functions.
                 if ((upper.equals("FIRST") || upper.equals("LAST")) && args.size() == 1) {
@@ -786,7 +883,7 @@ public class Parser {
                 return node;
             }
             // Niladic SQL datetime functions are written without parentheses.
-            String upper = first.getValue().toUpperCase();
+            String upper = first.getValue().toUpperCase(java.util.Locale.ROOT);
             if (upper.equals("CURRENT_DATE") || upper.equals("CURRENT_TIME")
                     || upper.equals("CURRENT_TIMESTAMP")) {
                 ExpressionNode fn = new ExpressionNode(
@@ -850,7 +947,7 @@ public class Parser {
 
         java.util.List<ExpressionNode> args = new java.util.ArrayList<>();
         args.add(value);
-        args.add(new ExpressionNode((Object) type.toString().toUpperCase()));
+        args.add(new ExpressionNode((Object) type.toString().toUpperCase(java.util.Locale.ROOT)));
         ExpressionNode fn = new ExpressionNode(syntheticToken(TokenType.IDENTIFIER, "CAST"));
         fn.setFunction("CAST", args);
         return fn;
@@ -863,7 +960,7 @@ public class Parser {
     private ExpressionNode parseExtract() throws ParseException {
         expect(TokenType.IDENTIFIER); // EXTRACT
         expect(TokenType.LPAREN);
-        String field = expect(TokenType.IDENTIFIER).getValue().toUpperCase();
+        String field = expect(TokenType.IDENTIFIER).getValue().toUpperCase(java.util.Locale.ROOT);
         expect(TokenType.FROM);
         ExpressionNode src = parseExpression();
         expect(TokenType.RPAREN);
@@ -944,9 +1041,16 @@ public class Parser {
         return result;
     }
 
+    /** A comparison operator node carrying this connection's trailing-space rule. */
+    private ExpressionNode comparison(Token op) {
+        ExpressionNode node = new ExpressionNode(op);
+        node.setIgnoreTrailingSpaces(matchJet);
+        return node;
+    }
+
     /** Builds an {@code a = b} comparison node (for simple CASE). */
     private ExpressionNode equals(ExpressionNode a, ExpressionNode b) {
-        ExpressionNode eq = new ExpressionNode(syntheticToken(TokenType.EQ, "="));
+        ExpressionNode eq = comparison(syntheticToken(TokenType.EQ, "="));
         eq.setLeft(a);
         eq.setRight(b);
         return eq;

@@ -5,6 +5,7 @@ import java.io.InputStream;
 import java.io.Reader;
 import java.math.BigDecimal;
 import java.net.URL;
+import java.nio.charset.Charset;
 import java.sql.Array;
 import java.sql.Blob;
 import java.sql.Clob;
@@ -14,6 +15,7 @@ import java.sql.Ref;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.RowId;
+import java.sql.SQLDataException;
 import java.sql.SQLException;
 import java.sql.SQLWarning;
 import java.sql.SQLXML;
@@ -23,8 +25,10 @@ import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Calendar;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import com.dbf.jdbc.engine.expr.FilterEngine;
 import com.dbf.jdbc.engine.operator.FieldAwareStream;
@@ -32,9 +36,11 @@ import com.dbf.jdbc.engine.operator.ProjectedReaderStream;
 import com.dbf.jdbc.engine.operator.RowStream;
 import com.dbf.jdbc.error.SQLExceptionFactory;
 import com.dbf.jdbc.result.RowProjector;
+import com.dbf.jdbc.result.TypeConverter;
 import com.dbf.jdbc.sql.ast.SelectNode;
 import com.dbf.jdbc.storage.DbfField;
 import com.dbf.jdbc.storage.DbfReader;
+import com.dbf.jdbc.storage.ScanGuard;
 
 /**
  * STREAMING ResultSet - NEVER loads all rows into memory
@@ -56,7 +62,6 @@ public class DBFResultSet implements ResultSet {
     private int fetchDirection = FETCH_FORWARD;
     
     // Streaming state
-    private boolean streaming = true;
     private Object[] currentRow = null;
     private boolean hasMoreRows = true;
     private int currentRowNumber = 0;
@@ -67,10 +72,16 @@ public class DBFResultSet implements ResultSet {
     // Decode mask for the plain reader path (null = decode every column)
     private final boolean[] neededColumns;
     
-    // For non-streaming (small result sets only)
-    private List<Object[]> cachedRows = null;
-    private int cachedIndex = -1;
-    
+    // Row fetched ahead by isLast()
+    private Object[] peekedRow = null;
+    private boolean peeked = false;
+
+    // Owner, for getStatement(), closeOnCompletion, query timeout and cancel
+    private DBFStatement statement;
+    private ScanGuard guard;
+    // SELECT DISTINCT: rows already returned (null when not DISTINCT)
+    private Set<List<Object>> distinctRows;
+
     // Unsupported operations message cache
     private static final String UNSUPPORTED_UPDATE = "UPDATE operations not supported in read-only ResultSet";
     
@@ -83,7 +94,6 @@ public class DBFResultSet implements ResultSet {
         this.reader = reader;
         this.rowStream = null;
         this.isStreamingFromOperator = false;
-        this.streaming = true;
 
         this.projector = new RowProjector(reader.getHeader().getFields(), selectNode);
 
@@ -110,15 +120,12 @@ public class DBFResultSet implements ResultSet {
         this.reader = null;
         this.rowStream = stream;
         this.isStreamingFromOperator = true;
-        this.streaming = true;
         this.filter = null;
         this.neededColumns = null; // upstream operators already pruned
         
         // Build projector from stream columns, using real field definitions
         // when the stream can provide them
         this.projector = new RowProjector(streamFields(stream), selectNode);
-        this.cachedRows = null;
-        this.cachedIndex = -1;
         this.currentRow = null;
         this.currentRowNumber = 0;
         this.hasMoreRows = true;
@@ -143,23 +150,63 @@ public class DBFResultSet implements ResultSet {
     @Override
     public boolean next() throws SQLException {
         checkClosed();
-
-        // Enforce a SQL TOP n / LIMIT n row cap
-        if (limit >= 0 && currentRowNumber >= limit) {
-            currentRow = null;
+        if (peeked) {
+            currentRow = peekedRow;
+            peekedRow = null;
+            peeked = false;
+        } else {
+            currentRow = hasMoreRows ? fetch() : null;
+        }
+        if (currentRow == null) {
             hasMoreRows = false;
             return false;
         }
+        currentRowNumber++;
+        return true;
+    }
 
-        if (streaming) {
-            if (isStreamingFromOperator) {
-                return nextFromStream();
-            } else {
-                return nextFromReader();
-            }
-        } else {
-            return nextCached();
+    /** The next row of the query, or null at the end or once the row limit is reached. */
+    private Object[] fetch() throws SQLException {
+        if (limit >= 0 && currentRowNumber >= limit) {
+            return null;
         }
+        if (guard != null && statement != null) {
+            guard.restartClock(statement.getQueryTimeout());
+        }
+        try {
+            Object[] row;
+            do {
+                row = isStreamingFromOperator ? rowStream.next() : fetchFromReader();
+            } while (row != null && distinctRows != null && !distinctRows.add(distinctKey(row)));
+            return row;
+        } catch (IOException e) {
+            throw SQLExceptionFactory.ioError("Error reading next row", e);
+        } catch (RuntimeException | StackOverflowError e) {
+            throw SQLExceptionFactory.internal(e);
+        }
+    }
+
+    /** 5, 5L and 5.0 are the same value for DISTINCT; text compares without trailing pad spaces. */
+    private static List<Object> distinctKey(Object[] row) {
+        Object[] key = new Object[row.length];
+        for (int i = 0; i < row.length; i++) {
+            Object v = row[i];
+            if (v instanceof Number) {
+                key[i] = new BigDecimal(v.toString()).stripTrailingZeros();
+            } else if (v instanceof String) {
+                key[i] = com.dbf.jdbc.sql.ast.ExpressionNode.stripTrailingSpaces((String) v);
+            } else {
+                key[i] = v;
+            }
+        }
+        return Arrays.asList(key);
+    }
+
+    /** Connects the result set to the statement that produced it. */
+    void setOwner(DBFStatement owner, ScanGuard scanGuard, boolean distinct) {
+        this.statement = owner;
+        this.guard = scanGuard;
+        this.distinctRows = distinct ? new HashSet<>() : null;
     }
 
     /** Sets the maximum number of rows this result set will return (TOP/LIMIT). */
@@ -167,81 +214,48 @@ public class DBFResultSet implements ResultSet {
         this.limit = limit;
     }
     
-    private boolean nextFromStream() throws SQLException {
-        try {
-            if (rowStream == null) return false;
-            
-            currentRow = rowStream.next();
-            if (currentRow != null) {
-                currentRowNumber++;
-                return true;
+    private Object[] fetchFromReader() throws IOException, SQLException {
+        while (reader.next()) {
+            if (reader.isDeleted()) continue;
+
+            Object[] fullRow = readFullRowFromReader();
+            int recnoValue = reader.getCurrentRecord() + 1;
+
+            if (filter == null || filter.matches(fullRow, recnoValue)) {
+                return projector.projectRow(fullRow, recnoValue);
             }
-            return false;
-        } catch (IOException e) {
-            throw SQLExceptionFactory.ioError("Error reading next row from stream", e);
         }
+        return null;
     }
-    
- // In DBFResultSet.java, update nextFromReader() method:
 
-    private boolean nextFromReader() throws SQLException {
-        try {
-            while (hasMoreRows) {
-                if (!reader.next()) {
-                    hasMoreRows = false;
-                    currentRow = null;
-                    return false;
-                }
-
-                if (reader.isDeleted()) continue;
-
-                Object[] fullRow = readFullRowFromReader();
-                int recnoValue = reader.getCurrentRecord() + 1;
-
-                if (filter == null || filter.matches(fullRow, recnoValue)) {
-                    currentRow = projector.projectRow(fullRow, recnoValue);
-                    currentRowNumber++;
-                    return true;
-                }
-            }
-            return false;
-        } catch (IOException e) {
-            throw SQLExceptionFactory.ioError("Error reading next row", e);
-        }
-    }
-    
-    private boolean nextCached() throws SQLException {
-        if (cachedRows == null || cachedIndex + 1 >= cachedRows.size()) {
-            currentRow = null;
-            return false;
-        }
-        cachedIndex++;
-        currentRow = cachedRows.get(cachedIndex);
-        currentRowNumber++;
-        return true;
-    }
-    
     @Override
     public void close() throws SQLException {
-        if (!closed) {
-            closed = true;
-            if (reader != null) {
-                try {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        currentRow = null;
+        peekedRow = null;
+        distinctRows = null;
+        try {
+            try {
+                if (reader != null) {
                     reader.close();
-                } catch (IOException e) {
-                    throw SQLExceptionFactory.ioError("Error closing reader", e);
+                }
+            } finally {
+                if (rowStream != null) {
+                    rowStream.close();
                 }
             }
-            if (rowStream != null) {
-                try {
-                    rowStream.close();
-                } catch (IOException e) {
-                    throw SQLExceptionFactory.ioError("Error closing stream", e);
-                }
+        } catch (IOException e) {
+            throw SQLExceptionFactory.ioError("Error closing result set", e);
+        } finally {
+            if (statement != null) {
+                statement.resultSetClosed(this);
             }
         }
     }
-    
+
     @Override
     public boolean wasNull() throws SQLException { 
         return wasNull; 
@@ -249,9 +263,8 @@ public class DBFResultSet implements ResultSet {
     
     // ==================== Data Getters ====================
     
- // In DBFResultSet.java, modify getValue() method:
-
     private Object getValue(int columnIndex) throws SQLException {
+        checkClosed();
         if (currentRow == null) {
             throw SQLExceptionFactory.noCurrentRow();
         }
@@ -272,102 +285,99 @@ public class DBFResultSet implements ResultSet {
         return value;
     }
 
-    private Number getNumber(int columnIndex) throws SQLException {
-        Object v = getValue(columnIndex);
-        if (v == null) return null;
-        if (v instanceof Number) return (Number) v;
-        try {
-            String s = v.toString().trim();
-            if (s.isEmpty()) return null;
-            return s.contains(".") ? Double.parseDouble(s) : Long.parseLong(s);
-        } catch (NumberFormatException e) {
-            return null;
-        }
-    }
-    
     @Override public String getString(int col) throws SQLException { 
         Object v = getValue(col);
         return v != null ? v.toString() : null;
     }
     
     @Override public boolean getBoolean(int col) throws SQLException {
-        Object v = getValue(col);
-        if (v == null) return false;
-        if (v instanceof Boolean) return (Boolean) v;
-        if (v instanceof Number) return ((Number) v).intValue() != 0;
-        String s = v.toString();
-        return s.equalsIgnoreCase("Y") || s.equalsIgnoreCase("T") || s.equalsIgnoreCase("TRUE");
+        return TypeConverter.toBoolean(getValue(col));
     }
-    
+
+    /**
+     * Numeric getters: NULL and blank text give 0, a fraction is dropped by the integer
+     * getters. Text that is not a number and values outside the target type's range are errors
+     * (SQLState 22018 / 22003), never a silently wrong number.
+     */
+    private long getIntegral(int col, long min, long max, String type) throws SQLException {
+        BigDecimal n = getBigDecimal(col);
+        if (n == null) {
+            return 0;
+        }
+        java.math.BigInteger whole = n.toBigInteger();
+        if (whole.bitLength() > 63 || whole.longValue() < min || whole.longValue() > max) {
+            throw new SQLDataException("Value " + n.toPlainString() + " in column " + col
+                + " is out of range for " + type, "22003");
+        }
+        return whole.longValue();
+    }
+
     @Override public byte getByte(int col) throws SQLException {
-        Number n = getNumber(col);
-        return n != null ? n.byteValue() : 0;
+        return (byte) getIntegral(col, Byte.MIN_VALUE, Byte.MAX_VALUE, "byte");
     }
-    
+
     @Override public short getShort(int col) throws SQLException {
-        Number n = getNumber(col);
-        return n != null ? n.shortValue() : 0;
+        return (short) getIntegral(col, Short.MIN_VALUE, Short.MAX_VALUE, "short");
     }
-    
+
     @Override public int getInt(int col) throws SQLException {
-        Number n = getNumber(col);
-        return n != null ? n.intValue() : 0;
+        Object v = getValue(col);
+        return v instanceof Integer ? (Integer) v
+            : (int) getIntegral(col, Integer.MIN_VALUE, Integer.MAX_VALUE, "int");
     }
-    
+
     @Override public long getLong(int col) throws SQLException {
-        Number n = getNumber(col);
-        return n != null ? n.longValue() : 0;
+        Object v = getValue(col);
+        return v instanceof Integer || v instanceof Long ? ((Number) v).longValue()
+            : getIntegral(col, Long.MIN_VALUE, Long.MAX_VALUE, "long");
     }
-    
+
     @Override public float getFloat(int col) throws SQLException {
-        Number n = getNumber(col);
-        return n != null ? n.floatValue() : 0;
+        return (float) getDouble(col);
     }
-    
+
     @Override public double getDouble(int col) throws SQLException {
-        Number n = getNumber(col);
+        Object v = getValue(col);
+        if (v instanceof Number) {
+            return ((Number) v).doubleValue();
+        }
+        BigDecimal n = TypeConverter.toBigDecimal(v);
         return n != null ? n.doubleValue() : 0;
     }
-    
+
     @Override public BigDecimal getBigDecimal(int col, int scale) throws SQLException {
-        Number n = getNumber(col);
-        if (n == null) return null;
-        return BigDecimal.valueOf(n.doubleValue()).setScale(scale, java.math.RoundingMode.HALF_UP);
+        BigDecimal n = getBigDecimal(col);
+        return n == null ? null : n.setScale(scale, java.math.RoundingMode.HALF_UP);
     }
-    
+
     @Override public BigDecimal getBigDecimal(int col) throws SQLException {
-        return getBigDecimal(col, 0);
+        return TypeConverter.toBigDecimal(getValue(col));
     }
-    
+
+    private Charset charset() {
+        return statement != null ? statement.charset() : java.nio.charset.StandardCharsets.UTF_8;
+    }
+
     @Override public byte[] getBytes(int col) throws SQLException {
         Object v = getValue(col);
         if (v == null) return null;
-        if (v instanceof byte[]) return (byte[]) v;
-        return v.toString().getBytes();
+        if (v instanceof byte[]) return ((byte[]) v).clone();
+        return v.toString().getBytes(charset());
     }
-    
+
     @Override public Date getDate(int col) throws SQLException {
-        Object v = getValue(col);
-        if (v == null) return null;
-        if (v instanceof Date) return (Date) v;
-        if (v instanceof java.util.Date) return new Date(((java.util.Date) v).getTime());
-        try {
-            return Date.valueOf(v.toString());
-        } catch (IllegalArgumentException e) {
-            return null;
-        }
+        return TypeConverter.toDate(getValue(col));
     }
-    
+
     @Override public Time getTime(int col) throws SQLException {
-        Date d = getDate(col);
-        return d != null ? new Time(d.getTime()) : null;
+        Timestamp t = getTimestamp(col);
+        return t != null ? new Time(t.getTime()) : null;
     }
-    
+
     @Override public Timestamp getTimestamp(int col) throws SQLException {
-        Date d = getDate(col);
-        return d != null ? new Timestamp(d.getTime()) : null;
+        return TypeConverter.toTimestamp(getValue(col));
     }
-    
+
     @Override public Object getObject(int col) throws SQLException {
         Object v = getValue(col);
         // Integer values surface as java.lang.Integer, not Long: the engine
@@ -387,7 +397,8 @@ public class DBFResultSet implements ResultSet {
     
     @Override public InputStream getAsciiStream(int col) throws SQLException {
         String s = getString(col);
-        return s != null ? new java.io.ByteArrayInputStream(s.getBytes()) : null;
+        return s != null ? new java.io.ByteArrayInputStream(
+            s.getBytes(java.nio.charset.StandardCharsets.US_ASCII)) : null;
     }
     
     @Override public InputStream getBinaryStream(int col) throws SQLException {
@@ -440,11 +451,34 @@ public class DBFResultSet implements ResultSet {
     
     // ==================== Navigation Status ====================
     
-    @Override public boolean isBeforeFirst() throws SQLException { return currentRowNumber == 0 && hasMoreRows; }
-    @Override public boolean isAfterLast() throws SQLException { return !hasMoreRows && currentRow == null; }
-    @Override public boolean isFirst() throws SQLException { return currentRowNumber == 1; }
-    @Override public boolean isLast() throws SQLException { return !hasMoreRows && currentRow != null; }
+    @Override public boolean isBeforeFirst() throws SQLException {
+        checkClosed();
+        return currentRowNumber == 0 && hasMoreRows && peek();
+    }
+    @Override public boolean isAfterLast() throws SQLException {
+        checkClosed();
+        return !hasMoreRows && currentRow == null && currentRowNumber > 0;
+    }
+    @Override public boolean isFirst() throws SQLException {
+        checkClosed();
+        return currentRowNumber == 1 && currentRow != null;
+    }
+    @Override public boolean isLast() throws SQLException {
+        checkClosed();
+        return currentRow != null && !peek();
+    }
+
+    /** Reads one row ahead; true if there is another row after the current position. */
+    private boolean peek() throws SQLException {
+        if (!peeked) {
+            peekedRow = hasMoreRows ? fetch() : null;
+            peeked = true;
+        }
+        return peekedRow != null;
+    }
+
     @Override public void beforeFirst() throws SQLException { 
+        checkClosed();
         if (reader != null) {
             reader.beforeFirst();
         }
@@ -454,11 +488,16 @@ public class DBFResultSet implements ResultSet {
         currentRow = null;
         currentRowNumber = 0;
         hasMoreRows = true;
-        if (!streaming && cachedRows != null) {
-            cachedIndex = -1;
+        peeked = false;
+        peekedRow = null;
+        if (distinctRows != null) {
+            distinctRows.clear();
         }
     }
     @Override public void afterLast() throws SQLException { 
+        checkClosed();
+        peeked = false;
+        peekedRow = null;
         if (reader != null) {
             reader.afterLast();
         }
@@ -467,7 +506,10 @@ public class DBFResultSet implements ResultSet {
     }
     @Override public boolean first() throws SQLException { beforeFirst(); return next(); }
     @Override public boolean last() throws SQLException { throw unsupported("last() in streaming mode"); }
-    @Override public int getRow() throws SQLException { return currentRowNumber; }
+    @Override public int getRow() throws SQLException {
+        checkClosed();
+        return currentRow != null ? currentRowNumber : 0;
+    }
     @Override public boolean absolute(int row) throws SQLException { throw unsupported("absolute() in streaming mode"); }
     @Override public boolean relative(int rows) throws SQLException { throw unsupported("relative() in streaming mode"); }
     @Override public boolean previous() throws SQLException { throw unsupported("previous() in streaming mode"); }
@@ -514,8 +556,11 @@ public class DBFResultSet implements ResultSet {
         return dummyFields;
     }
     
-    @Override public String getCursorName() throws SQLException { return null; }
-    @Override public Statement getStatement() throws SQLException { return null; }
+    @Override public String getCursorName() throws SQLException { throw unsupported("named cursors"); }
+    @Override public Statement getStatement() throws SQLException {
+        checkClosed();
+        return statement;
+    }
     @Override public SQLWarning getWarnings() throws SQLException { return warnings; }
     @Override public void clearWarnings() throws SQLException { warnings = null; }
     @Override public boolean isClosed() throws SQLException { return closed; }
@@ -588,10 +633,40 @@ public class DBFResultSet implements ResultSet {
     @Override public void moveToCurrentRow() throws SQLException { }
     
     @Override public <T> T getObject(int col, Class<T> type) throws SQLException {
-        Object obj = getObject(col);
-        if (type.isInstance(obj)) return type.cast(obj);
-        throw SQLExceptionFactory.dataConversionError("column_" + col, 
-            obj != null ? obj.getClass().getSimpleName() : "null", type.getSimpleName());
+        if (type == null) {
+            throw new SQLException("Type must not be null", "HY024");
+        }
+        Object v = getObject(col);
+        if (v == null || type.isInstance(v)) {
+            return type.cast(v);
+        }
+        Object out = null;
+        if (type == String.class) out = getString(col);
+        else if (type == Integer.class) out = getInt(col);
+        else if (type == Long.class) out = getLong(col);
+        else if (type == Double.class) out = getDouble(col);
+        else if (type == BigDecimal.class) out = getBigDecimal(col);
+        else if (type == Boolean.class) out = getBoolean(col);
+        else if (type == Short.class) out = getShort(col);
+        else if (type == Byte.class) out = getByte(col);
+        else if (type == Float.class) out = getFloat(col);
+        else if (type == java.math.BigInteger.class) out = blank(v) ? null : getBigDecimal(col).toBigInteger();
+        else if (type == Date.class) out = getDate(col);
+        else if (type == Time.class) out = getTime(col);
+        else if (type == Timestamp.class || type == java.util.Date.class) out = getTimestamp(col);
+        else if (type == java.time.LocalDate.class) out = getDate(col) == null ? null : getDate(col).toLocalDate();
+        else if (type == java.time.LocalDateTime.class) out = getTimestamp(col) == null ? null : getTimestamp(col).toLocalDateTime();
+        else if (type == byte[].class) out = getBytes(col);
+        else if (type == Clob.class) out = getClob(col);
+        else if (type == Blob.class) out = getBlob(col);
+        else throw SQLExceptionFactory.dataConversionError("column_" + col,
+            v.getClass().getSimpleName(), type.getSimpleName());
+        // blank text has no numeric value: NULL, not 0
+        return Number.class.isAssignableFrom(type) && blank(v) ? null : type.cast(out);
+    }
+
+    private static boolean blank(Object v) {
+        return v instanceof String && ((String) v).trim().isEmpty();
     }
     @Override public <T> T getObject(String label, Class<T> type) throws SQLException { 
         return getObject(findColumn(label), type); 
@@ -605,10 +680,13 @@ public class DBFResultSet implements ResultSet {
     @Override public void updateNString(String label, String s) throws SQLException { throwUnsupported(); }
     @Override public void updateNClob(int col, NClob n) throws SQLException { throwUnsupported(); }
     @Override public void updateNClob(String label, NClob n) throws SQLException { throwUnsupported(); }
-    @Override public NClob getNClob(int col) throws SQLException { return null; }
-    @Override public NClob getNClob(String label) throws SQLException { return null; }
-    @Override public SQLXML getSQLXML(int col) throws SQLException { return null; }
-    @Override public SQLXML getSQLXML(String label) throws SQLException { return null; }
+    @Override public NClob getNClob(int col) throws SQLException {
+        String s = getString(col);
+        return s == null ? null : new DBFNClob(s);
+    }
+    @Override public NClob getNClob(String label) throws SQLException { return getNClob(findColumn(label)); }
+    @Override public SQLXML getSQLXML(int col) throws SQLException { throw unsupported("getSQLXML"); }
+    @Override public SQLXML getSQLXML(String label) throws SQLException { throw unsupported("getSQLXML"); }
     @Override public void updateSQLXML(int col, SQLXML x) throws SQLException { throwUnsupported(); }
     @Override public void updateSQLXML(String label, SQLXML x) throws SQLException { throwUnsupported(); }
     @Override public String getNString(int col) throws SQLException { return getString(col); }
@@ -644,21 +722,33 @@ public class DBFResultSet implements ResultSet {
     @Override public void updateNClob(int col, Reader x) throws SQLException { throwUnsupported(); }
     @Override public void updateNClob(String label, Reader x) throws SQLException { throwUnsupported(); }
     
-    @Override public Date getDate(int col, Calendar cal) throws SQLException { return getDate(col); }
-    @Override public Date getDate(String label, Calendar cal) throws SQLException { return getDate(label); }
-    @Override public Time getTime(int col, Calendar cal) throws SQLException { return getTime(col); }
-    @Override public Time getTime(String label, Calendar cal) throws SQLException { return getTime(label); }
-    @Override public Timestamp getTimestamp(int col, Calendar cal) throws SQLException { return getTimestamp(col); }
-    @Override public Timestamp getTimestamp(String label, Calendar cal) throws SQLException { return getTimestamp(label); }
+    @Override public Date getDate(int col, Calendar cal) throws SQLException {
+        Date v = getDate(col);
+        return v == null || cal == null ? v : new Date(TypeConverter.fromLocal(v, cal));
+    }
+    @Override public Date getDate(String label, Calendar cal) throws SQLException { return getDate(findColumn(label), cal); }
+    @Override public Time getTime(int col, Calendar cal) throws SQLException {
+        Time v = getTime(col);
+        return v == null || cal == null ? v : new Time(TypeConverter.fromLocal(v, cal));
+    }
+    @Override public Time getTime(String label, Calendar cal) throws SQLException { return getTime(findColumn(label), cal); }
+    @Override public Timestamp getTimestamp(int col, Calendar cal) throws SQLException {
+        Timestamp v = getTimestamp(col);
+        return v == null || cal == null ? v : new Timestamp(TypeConverter.fromLocal(v, cal));
+    }
+    @Override public Timestamp getTimestamp(String label, Calendar cal) throws SQLException { return getTimestamp(findColumn(label), cal); }
     
     public void closeOnCompletion() throws SQLException { }
     public boolean isCloseOnCompletion() throws SQLException { return false; }
     @Override public Object getObject(int col, Map<String, Class<?>> map) throws SQLException { return getObject(col); }
     @Override public Object getObject(String label, Map<String, Class<?>> map) throws SQLException { return getObject(label); }
-    @Override public Ref getRef(int col) throws SQLException { return null; }
-    @Override public Ref getRef(String label) throws SQLException { return null; }
-    @Override public Blob getBlob(int col) throws SQLException { return null; }
-    @Override public Blob getBlob(String label) throws SQLException { return null; }
+    @Override public Ref getRef(int col) throws SQLException { throw unsupported("getRef"); }
+    @Override public Ref getRef(String label) throws SQLException { throw unsupported("getRef"); }
+    @Override public Blob getBlob(int col) throws SQLException {
+        byte[] b = getBytes(col);
+        return b == null ? null : new DBFBlob(b);
+    }
+    @Override public Blob getBlob(String label) throws SQLException { return getBlob(findColumn(label)); }
     @Override public Clob getClob(int col) throws SQLException {
         // Memo columns are typed Types.CLOB; some clients (and CachedRowSet on
         // some JDKs) fetch them via getClob rather than getObject/getString.
@@ -667,10 +757,10 @@ public class DBFResultSet implements ResultSet {
         return s == null ? null : new javax.sql.rowset.serial.SerialClob(s.toCharArray());
     }
     @Override public Clob getClob(String label) throws SQLException { return getClob(findColumn(label)); }
-    @Override public Array getArray(int col) throws SQLException { return null; }
-    @Override public Array getArray(String label) throws SQLException { return null; }
-    @Override public URL getURL(int col) throws SQLException { return null; }
-    @Override public URL getURL(String label) throws SQLException { return null; }
+    @Override public Array getArray(int col) throws SQLException { throw unsupported("getArray"); }
+    @Override public Array getArray(String label) throws SQLException { throw unsupported("getArray"); }
+    @Override public URL getURL(int col) throws SQLException { throw unsupported("getURL"); }
+    @Override public URL getURL(String label) throws SQLException { throw unsupported("getURL"); }
     @Override public void updateRef(int col, Ref x) throws SQLException { throwUnsupported(); }
     @Override public void updateRef(String label, Ref x) throws SQLException { throwUnsupported(); }
     @Override public void updateBlob(int col, Blob x) throws SQLException { throwUnsupported(); }

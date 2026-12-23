@@ -227,7 +227,7 @@ public final class NtxPlanner {
             List<DbfField> fields) {
         List<IndexInfo> out = new ArrayList<>();
         File dir = new File(folder);
-        File[] files = dir.listFiles((d, name) -> name.toLowerCase().endsWith(".ntx"));
+        File[] files = dir.listFiles((d, name) -> name.toLowerCase(java.util.Locale.ROOT).endsWith(".ntx"));
         if (files == null) {
             return out;
         }
@@ -242,7 +242,7 @@ public final class NtxPlanner {
                 StringBuilder colSql = new StringBuilder();
                 Set<String> seen = new LinkedHashSet<>();
                 for (KeyTerm t : terms) {
-                    if (!seen.add(t.field.toUpperCase())) {
+                    if (!seen.add(t.field.toUpperCase(java.util.Locale.ROOT))) {
                         continue; // same field referenced again (e.g. date parts)
                     }
                     cols.add(t.field);
@@ -299,7 +299,7 @@ public final class NtxPlanner {
             if (term.isEmpty()) {
                 continue;
             }
-            if (term.toLowerCase().contains("recn(")) {
+            if (term.toLowerCase(java.util.Locale.ROOT).contains("recn(")) {
                 break; // uniqueness suffix -> end of usable prefix
             }
             boolean upper = false;
@@ -333,11 +333,11 @@ public final class NtxPlanner {
             if (term.isEmpty()) {
                 continue;
             }
-            if (term.toLowerCase().contains("recn(")) {
+            if (term.toLowerCase(java.util.Locale.ROOT).contains("recn(")) {
                 break; // uniqueness suffix -> end of useful prefix
             }
-            boolean upper = term.toLowerCase().contains("upper(")
-                || term.toLowerCase().contains("ucase(");
+            boolean upper = term.toLowerCase(java.util.Locale.ROOT).contains("upper(")
+                || term.toLowerCase(java.util.Locale.ROOT).contains("ucase(");
             String fieldName = innerIdentifier(term);
             if (fieldName == null) {
                 break;
@@ -372,14 +372,14 @@ public final class NtxPlanner {
         for (KeyTerm term : terms) {
             String eq = equalityValue(conjuncts, term.field);
             if (eq != null) {
-                String v = term.upper ? eq.toUpperCase() : eq;
+                String v = term.upper ? eq.toUpperCase(java.util.Locale.ROOT) : eq;
                 prefix.append(pad(v, term.length));
                 pinnedEqualityCount++;
                 continue; // whole field pinned; carry on to the next term
             }
             String like = likePrefix(conjuncts, term.field);
             if (like != null) {
-                prefix.append(term.upper ? like.toUpperCase() : like);
+                prefix.append(term.upper ? like.toUpperCase(java.util.Locale.ROOT) : like);
                 likeUsed = true;
                 break; // partial pin -> cannot pin any later term
             }
@@ -480,15 +480,15 @@ public final class NtxPlanner {
             List<DbfField> fields) {
         List<File> result = new ArrayList<>();
         File dir = new File(folder);
-        File[] files = dir.listFiles((d, name) -> name.toLowerCase().endsWith(".ntx"));
+        File[] files = dir.listFiles((d, name) -> name.toLowerCase(java.util.Locale.ROOT).endsWith(".ntx"));
         if (files == null) {
             return result;
         }
         // Prefer indexes named after the table (MASTER*.NTX for MASTER), but
         // accept any whose first key field belongs to this table.
         for (File f : files) {
-            String base = f.getName().toLowerCase();
-            boolean nameMatch = base.startsWith(tableName.toLowerCase());
+            String base = f.getName().toLowerCase(java.util.Locale.ROOT);
+            boolean nameMatch = base.startsWith(tableName.toLowerCase(java.util.Locale.ROOT));
             if (nameMatch) {
                 result.add(0, f);
             } else {

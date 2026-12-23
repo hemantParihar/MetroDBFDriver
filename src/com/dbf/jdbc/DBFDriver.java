@@ -25,6 +25,9 @@ public class DBFDriver implements Driver {
     
     @Override
     public Connection connect(String url, Properties info) throws SQLException {
+        if (url == null) {
+            throw new SQLException("URL must not be null", "08001");
+        }
         if (!acceptsURL(url)) {
             return null;
         }
@@ -35,6 +38,7 @@ public class DBFDriver implements Driver {
         if (info != null) {
             merged.putAll(info);
         }
+        java.util.List<String> unknown = new java.util.ArrayList<>();
         String path = raw;
         int opt = raw.indexOf(';');
         if (opt >= 0) {
@@ -42,10 +46,14 @@ public class DBFDriver implements Driver {
             for (String pair : raw.substring(opt + 1).split(";")) {
                 if (pair.isEmpty()) continue;
                 int eq = pair.indexOf('=');
-                if (eq > 0) {
-                    merged.setProperty(pair.substring(0, eq).trim(),
-                        pair.substring(eq + 1).trim());
+                if (eq <= 0) {
+                    throw new SQLException("Malformed URL option '" + pair + "' (expected name=value)", "HY024");
                 }
+                String name = pair.substring(0, eq).trim();
+                if (!OPTIONS.contains(name)) {
+                    unknown.add(name);
+                }
+                merged.setProperty(name, pair.substring(eq + 1).trim());
             }
         }
         // URL forms like "jdbc:dbf:/D:/data" carry a leading slash before the
@@ -61,7 +69,7 @@ public class DBFDriver implements Driver {
         // Validate path exists
         File dir = new File(path);
         if (!dir.exists() || !dir.isDirectory()) {
-            throw new SQLException("Invalid DBF directory: " + path);
+            throw new SQLException("Invalid DBF directory: " + path, "08001");
         }
 
         // Get charset from properties or default to UTF-8. Reject an unknown name
@@ -85,16 +93,25 @@ public class DBFDriver implements Driver {
         boolean masterOff = "off".equalsIgnoreCase(master);
         boolean masterOn = "on".equalsIgnoreCase(master);
         conn.setIndexRead(!masterOff
-            && parseBool(merged.getProperty("indexRead"), masterOn));
+            && parseBool(merged, "indexRead", masterOn));
         conn.setIndexWrite(!masterOff
-            && parseBool(merged.getProperty("indexWrite"), false));
+            && parseBool(merged, "indexWrite", false));
+
+        // matchJet=true: read and compare text as the Microsoft dBase (Jet) driver
+        // does (no trailing pad spaces). Default off: values exactly as stored.
+        conn.setMatchJet(parseBool(merged, "matchJet", false));
 
         // Write-lock scheme. Default "clipper" (DBFNTX byte-range lock on the
         // .dbf) so writes coordinate with a running Clipper app (e.g. METRO).
         // "clipper2" = ntxlock2 large-file scheme; "sidecar"/"none" = the private
         // <table>.dbf.lck file (no coordination with native apps).
-        conn.setLockScheme(LockScheme.parse(
-            merged.getProperty("lockScheme", merged.getProperty("lock"))));
+        // A misspelt scheme must fail: locking the wrong bytes protects nothing.
+        try {
+            conn.setLockScheme(LockScheme.parse(
+                merged.getProperty("lockScheme", merged.getProperty("lock"))));
+        } catch (IllegalArgumentException e) {
+            throw new SQLException(e.getMessage(), "HY024", e);
+        }
 
         // How long a write waits for a record/table locked by another program
         // (e.g. a METRO user editing that record) before failing with HYT00.
@@ -107,16 +124,37 @@ public class DBFDriver implements Driver {
                     + "' (milliseconds; -1 = wait forever, 0 = no wait)", "HY024", e);
             }
         }
+        for (String name : unknown) {
+            // a misspelt option must not pass unnoticed
+            conn.addWarning(new SQLWarning("Unknown connection option ignored: " + name
+                + " (known: " + String.join(", ", OPTIONS) + ")", "01S00"));
+        }
         return conn;
     }
 
-    private static boolean parseBool(String value, boolean defaultValue) {
-        if (value == null) return defaultValue;
-        String v = value.trim();
-        return v.equalsIgnoreCase("true") || v.equalsIgnoreCase("on")
-            || v.equalsIgnoreCase("yes") || v.equals("1");
+    private static final java.util.List<String> OPTIONS = java.util.Arrays.asList("charset", "matchJet",
+        "lockScheme", "lock", "lockTimeout", "index", "indexRead", "indexWrite", "user", "password");
+
+    private static boolean parseBool(Properties options, String name, boolean defaultValue) throws SQLException {
+        String value = options.getProperty(name);
+        if (value == null || value.trim().isEmpty()) return defaultValue;
+        switch (value.trim().toLowerCase(java.util.Locale.ROOT)) {
+            case "true":
+            case "on":
+            case "yes":
+            case "1":
+                return true;
+            case "false":
+            case "off":
+            case "no":
+            case "0":
+                return false;
+            default:
+                throw new SQLException("Invalid value '" + value + "' for option " + name
+                    + " (use true or false)", "HY024");
+        }
     }
-    
+
     @Override
     public boolean acceptsURL(String url) throws SQLException {
         return url != null && url.startsWith("jdbc:dbf:");
@@ -138,13 +176,23 @@ public class DBFDriver implements Driver {
         DriverPropertyInfo indexWrite = new DriverPropertyInfo("indexWrite", "off");
         indexWrite.description = "Maintain Clipper .NTX indexes on INSERT/UPDATE/DELETE";
         indexWrite.choices = new String[] { "on", "off" };
-        return new DriverPropertyInfo[] { charset, lockScheme, lockTimeout, indexRead, indexWrite };
+        DriverPropertyInfo matchJet = new DriverPropertyInfo("matchJet", "false");
+        matchJet.description = "true: CHAR values lose trailing spaces and comparisons ignore them, "
+            + "like the Microsoft dBase (Jet) driver; false: exactly as stored";
+        matchJet.choices = new String[] { "true", "false" };
+        DriverPropertyInfo[] all = { charset, lockScheme, lockTimeout, indexRead, indexWrite, matchJet };
+        for (DriverPropertyInfo p : all) {
+            if (info != null && info.getProperty(p.name) != null) {
+                p.value = info.getProperty(p.name);
+            }
+        }
+        return all;
     }
     
     /** Driver version -- single source of truth (also used by DatabaseMetaData). See CHANGELOG.md. */
-    public static final String VERSION = "1.2.0";
+    public static final String VERSION = "1.4.0";
     public static final int MAJOR_VERSION = 1;
-    public static final int MINOR_VERSION = 2;
+    public static final int MINOR_VERSION = 4;
 
     @Override
     public int getMajorVersion() {

@@ -53,7 +53,11 @@ public class DBFConnection implements Connection {
     // Weak keys: a statement the application dropped can still be collected.
     private final java.util.Set<Statement> openStatements =
         java.util.Collections.newSetFromMap(new java.util.WeakHashMap<Statement, Boolean>());
+    // matchJet: text behaves as through the Microsoft dBase (Jet) driver. Off by default.
+    private volatile boolean matchJet = false;
     private volatile boolean closed = false;
+    private volatile boolean readOnly = false;
+    private volatile int networkTimeout = 0;
     private volatile boolean autoCommit = true;
     private volatile int transactionIsolation = TRANSACTION_READ_UNCOMMITTED;
     private final Object warningLock = new Object();
@@ -75,6 +79,21 @@ public class DBFConnection implements Connection {
     
     public String getCharset() {
         return charset;
+    }
+
+    /** True when text values are read and compared as Jet does ({@code matchJet=true}). */
+    public boolean isMatchJet() {
+        return matchJet;
+    }
+
+    /**
+     * On: CHAR values are returned without their trailing pad spaces and comparisons
+     * ignore trailing spaces, as in the Microsoft dBase (Jet) driver. Off (default):
+     * values are returned and compared exactly as stored. Applies to statements
+     * executed after the call.
+     */
+    public void setMatchJet(boolean matchJet) {
+        this.matchJet = matchJet;
     }
 
     public boolean isIndexReadEnabled() {
@@ -128,12 +147,6 @@ public class DBFConnection implements Connection {
         return new DBFStatement(this);
     }
     
-//    @Override
-//    public PreparedStatement prepareStatement(String sql) throws SQLException {
-//        checkClosed();
-//        return new DBFPreparedStatement(this, sql);
-//    }
-    
     @Override
     public CallableStatement prepareCall(String sql) throws SQLException {
         throw new SQLFeatureNotSupportedException("CallableStatement not supported");
@@ -142,7 +155,10 @@ public class DBFConnection implements Connection {
     @Override
     public String nativeSQL(String sql) throws SQLException {
         checkClosed();
-        return sql;
+        if (sql == null) {
+            throw new SQLException("SQL must not be null", "HY009");
+        }
+        return com.dbf.jdbc.sql.JdbcEscapes.translate(sql);
     }
     
     @Override
@@ -170,7 +186,7 @@ public class DBFConnection implements Connection {
     public void commit() throws SQLException {
         checkClosed();
         if (autoCommit) {
-            throw new SQLException("Cannot commit when autoCommit is enabled");
+            throw new SQLException("Cannot commit when autoCommit is enabled", "25000");
         }
         synchronized (txnLock) {
             if (currentTxn != null) {
@@ -184,24 +200,38 @@ public class DBFConnection implements Connection {
     public void rollback() throws SQLException {
         checkClosed();
         if (autoCommit) {
-            throw new SQLException("Cannot rollback when autoCommit is enabled");
+            throw new SQLException("Cannot rollback when autoCommit is enabled", "25000");
         }
+        rollbackTransaction();
+    }
+
+    /** Undoes the open transaction, if any; its locks are released even when this fails. */
+    private void rollbackTransaction() throws SQLException {
         synchronized (txnLock) {
-            if (currentTxn != null) {
-                currentTxn.rollback();
-                currentTxn = null;
+            Transaction txn = currentTxn;
+            currentTxn = null;
+            if (txn != null) {
+                try {
+                    txn.rollback();
+                } catch (IOException e) {
+                    throw new SQLException(e.getMessage(), "40000", e);
+                }
             }
         }
     }
 
     @Override
     public void close() throws SQLException {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        SQLException first = null;
         // Closing with an open transaction rolls it back (and frees its locks).
-        synchronized (txnLock) {
-            if (currentTxn != null) {
-                currentTxn.rollback();
-                currentTxn = null;
-            }
+        try {
+            rollbackTransaction();
+        } catch (SQLException e) {
+            first = e;
         }
         // Close every statement still open (and with it its result set and file
         // handles), as the JDBC spec requires.
@@ -210,7 +240,6 @@ public class DBFConnection implements Connection {
             open = openStatements.toArray(new Statement[0]);
             openStatements.clear();
         }
-        SQLException first = null;
         for (Statement s : open) {
             try {
                 s.close();
@@ -220,7 +249,6 @@ public class DBFConnection implements Connection {
                 }
             }
         }
-        closed = true;
         if (first != null) {
             throw first;
         }
@@ -235,6 +263,7 @@ public class DBFConnection implements Connection {
      */
     public WriteLock beginAppend(String tableName, int rows) throws SQLException {
         String table = normalizeTableName(tableName);
+        checkWritable();
         if (autoCommit) {
             checkClosed();
             try {
@@ -256,6 +285,7 @@ public class DBFConnection implements Connection {
      */
     public WriteLock beginRecordWrite(String tableName, int[] recnos) throws SQLException {
         String table = normalizeTableName(tableName);
+        checkWritable();
         if (autoCommit) {
             checkClosed();
             try {
@@ -265,6 +295,37 @@ public class DBFConnection implements Connection {
             }
         }
         return beginTransactionTable(table);
+    }
+
+    private void checkWritable() throws SQLException {
+        checkClosed();
+        if (readOnly) {
+            throw new SQLException("Connection is read-only (setReadOnly(true))", "25006");
+        }
+    }
+
+    /** Must precede every CREATE, ALTER and DROP. */
+    public void beginDdl() throws SQLException {
+        checkWritable();
+    }
+
+    /**
+     * Locks a whole table for a structure change, waiting for other programs' locks. DDL cannot
+     * be rolled back, so it is refused for a table the open transaction has changed.
+     */
+    public WriteLock lockForDdl(String tableName) throws SQLException {
+        String table = normalizeTableName(tableName);
+        synchronized (txnLock) {
+            if (currentTxn != null && currentTxn.hasTable(table)) {
+                throw new SQLException("Table " + table
+                    + " was changed in the open transaction: commit or roll back first", "25001");
+            }
+        }
+        try {
+            return lockScheme.lockTable(tableFile(table), lockTimeoutMs);
+        } catch (IOException e) {
+            throw lockError(table, e);
+        }
     }
 
     private WriteLock beginTransactionTable(String table) throws SQLException {
@@ -291,7 +352,8 @@ public class DBFConnection implements Connection {
         if (e instanceof LockTimeoutException) {
             return new SQLTimeoutException(e.getMessage(), "HYT00", e);
         }
-        return new SQLException("Could not lock table " + table + ": " + e.getMessage(), e);
+        return new SQLException("Could not lock table " + table + ": " + e.getMessage(),
+            e instanceof java.io.FileNotFoundException ? "42S02" : "58030", e);
     }
 
     /**
@@ -368,13 +430,18 @@ public class DBFConnection implements Connection {
     @Override
     public void setReadOnly(boolean readOnly) throws SQLException {
         checkClosed();
-        // DBF is always read-only in this version
+        synchronized (txnLock) {
+            if (currentTxn != null && readOnly != this.readOnly) {
+                throw new SQLException("Cannot change read-only mode inside a transaction", "25001");
+            }
+        }
+        this.readOnly = readOnly;
     }
     
     @Override
     public boolean isReadOnly() throws SQLException {
         checkClosed();
-        return true;
+        return readOnly;
     }
     
     @Override
@@ -395,7 +462,7 @@ public class DBFConnection implements Connection {
         // Writes reach the file at once (undo-logged for rollback), so other connections
         // can see uncommitted data: READ_UNCOMMITTED is the only real isolation level.
         if (level != TRANSACTION_NONE && level != TRANSACTION_READ_UNCOMMITTED) {
-            throw new SQLException("DBF supports only TRANSACTION_READ_UNCOMMITTED (or TRANSACTION_NONE)");
+            throw new SQLException("DBF supports only TRANSACTION_READ_UNCOMMITTED (or TRANSACTION_NONE)", "HY024");
         }
         this.transactionIsolation = level;
     }
@@ -422,14 +489,14 @@ public class DBFConnection implements Connection {
         }
     }
 
-    /** Appends a warning to the chain (thread-safe). */
     /** Commits the open transaction (caller holds txnLock); index problems become warnings. */
     private void commitTransaction() {
         for (String problem : currentTxn.commit()) {
-            addWarning(new SQLWarning("Index not updated at commit: " + problem, "01000"));
+            addWarning(new SQLWarning("At commit: " + problem, "01000"));
         }
     }
 
+    /** Appends a warning to the chain (thread-safe). */
     void addWarning(SQLWarning warning) {
         if (warning == null) {
             return;
@@ -445,15 +512,22 @@ public class DBFConnection implements Connection {
     
     @Override
     public Statement createStatement(int resultSetType, int resultSetConcurrency) throws SQLException {
-        checkClosed();
+        noteResultSetType(resultSetType, resultSetConcurrency);
         return createStatement();
     }
-    
-//    @Override
-//    public PreparedStatement prepareStatement(String sql, int resultSetType, int resultSetConcurrency) throws SQLException {
-//        checkClosed();
-//        return prepareStatement(sql);
-//    }
+
+    /** JDBC: an unsupported result set type is replaced by a supported one, with a warning. */
+    private void noteResultSetType(int type, int concurrency) throws SQLException {
+        checkClosed();
+        if (type != ResultSet.TYPE_FORWARD_ONLY && type != ResultSet.TYPE_SCROLL_INSENSITIVE
+                && type != ResultSet.TYPE_SCROLL_SENSITIVE
+                || concurrency != ResultSet.CONCUR_READ_ONLY && concurrency != ResultSet.CONCUR_UPDATABLE) {
+            throw new SQLException("Invalid result set type or concurrency", "HY024");
+        }
+        if (type != ResultSet.TYPE_FORWARD_ONLY || concurrency != ResultSet.CONCUR_READ_ONLY) {
+            addWarning(new SQLWarning("Result sets are forward-only and read-only", "01S02"));
+        }
+    }
     
     @Override
     public CallableStatement prepareCall(String sql, int resultSetType, int resultSetConcurrency) throws SQLException {
@@ -462,7 +536,8 @@ public class DBFConnection implements Connection {
     
     @Override
     public Map<String, Class<?>> getTypeMap() throws SQLException {
-        throw new SQLFeatureNotSupportedException("getTypeMap not supported");
+        checkClosed();
+        return new java.util.HashMap<>();
     }
     
     @Override
@@ -473,7 +548,9 @@ public class DBFConnection implements Connection {
     @Override
     public void setHoldability(int holdability) throws SQLException {
         checkClosed();
-        // Ignore
+        if (holdability != ResultSet.HOLD_CURSORS_OVER_COMMIT) {
+            throw new SQLFeatureNotSupportedException("Only HOLD_CURSORS_OVER_COMMIT is supported");
+        }
     }
     
     @Override
@@ -504,15 +581,10 @@ public class DBFConnection implements Connection {
     
     @Override
     public Statement createStatement(int resultSetType, int resultSetConcurrency, int resultSetHoldability) throws SQLException {
-        return createStatement();
+        return createStatement(resultSetType, resultSetConcurrency);
     }
     
  
-//    @Override
-//    public PreparedStatement prepareStatement(String sql, int resultSetType, int resultSetConcurrency, int resultSetHoldability) throws SQLException {
-//        return prepareStatement(sql);
-//    }
-    
     @Override
     public CallableStatement prepareCall(String sql, int resultSetType, int resultSetConcurrency, int resultSetHoldability) throws SQLException {
         throw new SQLFeatureNotSupportedException("CallableStatement not supported");
@@ -557,12 +629,20 @@ public class DBFConnection implements Connection {
     
     @Override
     public boolean isValid(int timeout) throws SQLException {
-        return !closed;
+        if (timeout < 0) {
+            throw new SQLException("Timeout cannot be negative", "HY024");
+        }
+        // a dropped network share makes the folder disappear
+        return !closed && new java.io.File(path).isDirectory();
     }
     
     @Override
     public void setClientInfo(String name, String value) throws SQLClientInfoException {
-        clientInfo.setProperty(name, value);
+        if (value == null) {
+            clientInfo.remove(name);
+        } else {
+            clientInfo.setProperty(name, value);
+        }
     }
     
     @Override
@@ -572,12 +652,14 @@ public class DBFConnection implements Connection {
     
     @Override
     public String getClientInfo(String name) throws SQLException {
+        checkClosed();
         return clientInfo.getProperty(name);
     }
     
     @Override
     public Properties getClientInfo() throws SQLException {
-        return clientInfo;
+        checkClosed();
+        return (Properties) clientInfo.clone();
     }
     
     @Override
@@ -602,17 +684,40 @@ public class DBFConnection implements Connection {
     
     @Override
     public void abort(Executor executor) throws SQLException {
-        closed = true;
+        if (executor == null) {
+            throw new SQLException("Executor must not be null", "HY024");
+        }
+        if (closed) {
+            return;
+        }
+        // stop running scans first, then release files and locks in the background
+        synchronized (openStatements) {
+            for (Statement s : openStatements) {
+                ((DBFStatement) s).scanGuard().cancel();
+            }
+        }
+        executor.execute(() -> {
+            try {
+                close();
+            } catch (SQLException e) {
+                // abort reports nothing; the connection is closed either way
+            }
+        });
     }
     
     @Override
     public void setNetworkTimeout(Executor executor, int milliseconds) throws SQLException {
-        // Ignore
+        checkClosed();
+        if (milliseconds < 0) {
+            throw new SQLException("Timeout cannot be negative", "HY024");
+        }
+        networkTimeout = milliseconds; // reported back only: file access has no socket to time out
     }
     
     @Override
     public int getNetworkTimeout() throws SQLException {
-        return 0;
+        checkClosed();
+        return networkTimeout;
     }
     
     @Override
@@ -630,7 +735,7 @@ public class DBFConnection implements Connection {
     
     private void checkClosed() throws SQLException {
         if (closed) {
-            throw new SQLException("Connection is closed");
+            throw new SQLException("Connection is closed", "08003");
         }
     }
     
@@ -643,11 +748,12 @@ public class DBFConnection implements Connection {
 
     @Override
     public PreparedStatement prepareStatement(String sql, int resultSetType, int resultSetConcurrency) throws SQLException {
+        noteResultSetType(resultSetType, resultSetConcurrency);
         return prepareStatement(sql);
     }
 
     @Override
     public PreparedStatement prepareStatement(String sql, int resultSetType, int resultSetConcurrency, int resultSetHoldability) throws SQLException {
-        return prepareStatement(sql);
+        return prepareStatement(sql, resultSetType, resultSetConcurrency);
     }
 }

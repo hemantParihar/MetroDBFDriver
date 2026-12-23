@@ -22,10 +22,11 @@ public final class SqlText {
         List<String> parts = new ArrayList<>();
         StringBuilder current = new StringBuilder();
         int depth = 0;
-        boolean inQuote = false;
+        char quote = 0; // the quote character we are inside of, or 0
         for (char c : s.toCharArray()) {
-            if (c == '\'') {
-                inQuote = !inQuote;
+            boolean inQuote = quote != 0;
+            if (inQuote ? c == quote : c == '\'' || c == '"') {
+                quote = inQuote ? 0 : c;
                 current.append(c);
             } else if (!inQuote && c == '(') {
                 depth++;
@@ -53,25 +54,23 @@ public final class SqlText {
         return -1;
     }
 
-    public static List<String> splitCsvRespectingQuotes(String valuesStr) {
-        List<String> valueList = new ArrayList<>();
-        StringBuilder current = new StringBuilder();
-        boolean inQuote = false;
-        for (char c : valuesStr.toCharArray()) {
-            if (c == '\'') {
-                inQuote = !inQuote;
-                current.append(c);
-            } else if (c == ',' && !inQuote) {
-                valueList.add(current.toString().trim());
-                current = new StringBuilder();
-            } else {
-                current.append(c);
+    /** Index of the {@code )} matching the {@code (} at {@code open}, or -1; skips quoted text. */
+    public static int matchingParen(String sql, int open) {
+        int depth = 0;
+        char quote = 0;
+        for (int i = open; i < sql.length(); i++) {
+            char c = sql.charAt(i);
+            if (quote != 0) {
+                quote = c == quote ? 0 : quote;
+            } else if (c == '\'' || c == '"') {
+                quote = c;
+            } else if (c == '(') {
+                depth++;
+            } else if (c == ')' && --depth == 0) {
+                return i;
             }
         }
-        if (current.length() > 0) {
-            valueList.add(current.toString().trim());
-        }
-        return valueList;
+        return -1;
     }
 
     /**
@@ -105,6 +104,15 @@ public final class SqlText {
         return i;
     }
 
+    /** The text without surrounding blanks and trailing semicolons. */
+    public static String stripSemicolon(String s) {
+        String t = s.trim();
+        while (t.endsWith(";")) {
+            t = t.substring(0, t.length() - 1).trim();
+        }
+        return t;
+    }
+
     /** Consumes the given keyword (case-insensitive) at {@code i}, returning the index after it. */
     public static int expectKeyword(String sql, int i, String keyword) throws SQLException {
         int end = i;
@@ -112,7 +120,7 @@ public final class SqlText {
             end++;
         }
         if (!sql.substring(i, end).equalsIgnoreCase(keyword)) {
-            throw new SQLException("Expected '" + keyword + "' in UPDATE statement: " + sql);
+            throw new SQLException("Expected '" + keyword + "' at position " + (i + 1) + " in: " + sql, "42000");
         }
         return end;
     }
@@ -175,10 +183,6 @@ public final class SqlText {
         i++; // opening quote
         while (i < n) {
             char c = sql.charAt(i);
-            if (c == '\\' && i + 1 < n) {
-                i += 2; // escaped char
-                continue;
-            }
             i++;
             if (c == quote) {
                 break;
@@ -193,7 +197,7 @@ public final class SqlText {
         String alias = null;
         for (String t : spec.trim().split("\\s+")) {
             if (t.isEmpty()) continue;
-            String u = t.toUpperCase();
+            String u = t.toUpperCase(java.util.Locale.ROOT);
             if (u.equals("AS") || u.equals("INNER") || u.equals("LEFT") || u.equals("RIGHT")
                 || u.equals("OUTER") || u.equals("FULL") || u.equals("CROSS") || u.equals("JOIN")) {
                 continue;

@@ -209,7 +209,7 @@ public class Lexer {
         }
 
         String value = sb.toString();
-        String lower = value.toLowerCase();
+        String lower = value.toLowerCase(java.util.Locale.ROOT);
 
         TokenType type = keywords.getOrDefault(lower, TokenType.IDENTIFIER);
         tokens.add(new Token(type, value, startLine, startCol));  // Store the value!
@@ -273,23 +273,18 @@ public class Lexer {
                 }
                 advance();
                 sb.append(quote);
-            } else if (currentChar == '\\') {
-                advance();
-                if (currentChar == 'n') sb.append('\n');
-                else if (currentChar == 't') sb.append('\t');
-                else if (currentChar == 'r') sb.append('\r');
-                else if (currentChar == '\'') sb.append('\'');
-                else if (currentChar == '"') sb.append('"');
-                else sb.append((char) currentChar);
             } else {
+                // a backslash is an ordinary character, as in standard SQL and Jet
                 sb.append((char) currentChar);
             }
             advance();
         }
 
-        if (currentChar == quote) {
-            advance(); // Skip closing quote
+        if (currentChar != quote) {
+            throw new SqlSyntaxException("Unterminated string literal starting at line " + startLine
+                + ", column " + startCol);
         }
+        advance(); // Skip closing quote
 
         tokens.add(new Token(TokenType.STRING, sb.toString(), startLine, startCol));
     }
@@ -320,13 +315,13 @@ public class Lexer {
         // Already ISO?
         if (text.matches("\\d{4}-\\d{1,2}-\\d{1,2}")) {
             String[] p = text.split("-");
-            return String.format("%04d-%02d-%02d",
+            return String.format(java.util.Locale.ROOT, "%04d-%02d-%02d",
                 Integer.parseInt(p[0]), Integer.parseInt(p[1]), Integer.parseInt(p[2]));
         }
         // US mm/dd/yyyy
         if (text.matches("\\d{1,2}/\\d{1,2}/\\d{4}")) {
             String[] p = text.split("/");
-            return String.format("%04d-%02d-%02d",
+            return String.format(java.util.Locale.ROOT, "%04d-%02d-%02d",
                 Integer.parseInt(p[2]), Integer.parseInt(p[0]), Integer.parseInt(p[1]));
         }
         return text;
@@ -385,6 +380,15 @@ public class Lexer {
         }
 
         tokens.add(new Token(type, String.valueOf(c), startLine, startCol));
+    }
+
+    /** Text that cannot be split into tokens. */
+    public static final class SqlSyntaxException extends IOException {
+        private static final long serialVersionUID = 1L;
+
+        SqlSyntaxException(String message) {
+            super(message);
+        }
     }
 
     public Token nextToken() {

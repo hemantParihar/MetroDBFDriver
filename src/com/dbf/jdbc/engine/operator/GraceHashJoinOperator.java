@@ -383,7 +383,7 @@ public class GraceHashJoinOperator implements RowStream {
         try {
             return Double.parseDouble(s);
         } catch (NumberFormatException e) {
-            return s.toUpperCase();
+            return s.toUpperCase(java.util.Locale.ROOT);
         }
     }
 

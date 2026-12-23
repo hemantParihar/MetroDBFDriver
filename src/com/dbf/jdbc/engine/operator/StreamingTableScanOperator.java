@@ -53,10 +53,10 @@ public class StreamingTableScanOperator implements RowStream {
         }
         for (int i = 0; i < sourceFields.size(); i++) {
             String name = sourceFields.get(i).getName();
-            columnNames[i] = qualifier != null ? qualifier.toUpperCase() + "." + name : name;
+            columnNames[i] = qualifier != null ? qualifier.toUpperCase(java.util.Locale.ROOT) + "." + name : name;
             columnTypes[i] = mapFieldTypeToSqlType(sourceFields.get(i).getType());
             if (needed != null) {
-                needed[i] = neededNames.contains(name.toUpperCase());
+                needed[i] = neededNames.contains(name.toUpperCase(java.util.Locale.ROOT));
             }
         }
         this.neededColumns = needed;
@@ -93,6 +93,11 @@ public class StreamingTableScanOperator implements RowStream {
         return null;
     }
     
+    @Override
+    public int currentRecno() {
+        return reader.getCurrentRecord() + 1;
+    }
+
     @Override
     public String[] getColumnNames() {
         return columnNames;

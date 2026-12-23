@@ -27,7 +27,6 @@ public class DbfHeader {
     private byte[] reserved2 = new byte[2];
     
     private List<DbfField> fields = new ArrayList<>();
-    private int fieldCount;
     
     // Header size constant
     public static final int FIXED_HEADER_SIZE = 32;
@@ -36,6 +35,9 @@ public class DbfHeader {
     private boolean hasMemo = false;
     
     public void read(RandomAccessFile file, Charset charset) throws IOException {
+        if (file.length() < FIXED_HEADER_SIZE + 1) {
+            throw new IOException("Not a DBF file: only " + file.length() + " bytes long");
+        }
         file.seek(0);
         
         // Version
@@ -60,7 +62,8 @@ public class DbfHeader {
         headerSize = readUnsignedShortLE(file);
         recordSize = readUnsignedShortLE(file);
 
-        if (recordCount < 0 || headerSize < FIXED_HEADER_SIZE + 1 || recordSize < 1) {
+        if (recordCount < 0 || headerSize < FIXED_HEADER_SIZE + 1 || recordSize < 1
+                || headerSize > file.length()) {
             throw new IOException("Corrupt DBF header: recordCount=" + recordCount
                 + ", headerSize=" + headerSize + ", recordSize=" + recordSize);
         }
@@ -105,12 +108,9 @@ public class DbfHeader {
             fields.add(field);
         }
         
-        fieldCount = fields.size();
-        
-        // Verify header size
-        int expectedHeaderSize = FIXED_HEADER_SIZE + (fields.size() * FIELD_DESCRIPTOR_SIZE) + 1;
-        if (headerSize != expectedHeaderSize) {
-            // Warning: header size mismatch
+        if (fields.isEmpty() || offset > recordSize) {
+            throw new IOException("Corrupt DBF header: " + fields.size() + " fields need "
+                + offset + " bytes but the record size is " + recordSize);
         }
         
      // After reading fields, check for memo fields

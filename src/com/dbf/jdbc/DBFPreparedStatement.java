@@ -9,6 +9,7 @@ import java.math.BigDecimal;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.sql.Array;
+import java.sql.BatchUpdateException;
 import java.sql.Blob;
 import java.sql.Clob;
 import java.sql.Date;
@@ -31,14 +32,11 @@ import java.util.Arrays;
 import java.util.Calendar;
 import java.util.List;
 import java.util.Locale;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 import com.dbf.jdbc.dml.InsertExecutor;
 import com.dbf.jdbc.error.SQLExceptionFactory;
 import com.dbf.jdbc.result.TypeConverter;
-import com.dbf.jdbc.sql.SqlLiterals;
-import com.dbf.jdbc.sql.SqlText;
+import com.dbf.jdbc.sql.JdbcEscapes;
 import com.dbf.jdbc.sql.parser.ParameterBinding;
 
 /**
@@ -58,10 +56,6 @@ import com.dbf.jdbc.sql.parser.ParameterBinding;
  */
 public class DBFPreparedStatement extends DBFStatement implements PreparedStatement {
 
-    private static final Pattern INSERT_HEAD =
-        Pattern.compile("^\\s*INSERT\\s+INTO\\s+(.+?)\\s*(\\((.*?)\\))?\\s*VALUES\\s*\\(",
-            Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
-
     private final String originalSql;
     /** SQL with the k-th {@code ?} replaced by the marker {@code ?k}. */
     private final String markedSql;
@@ -75,9 +69,10 @@ public class DBFPreparedStatement extends DBFStatement implements PreparedStatem
     public DBFPreparedStatement(DBFConnection connection, String sql) throws SQLException {
         super(connection);
         if (sql == null) {
-            throw new SQLException("SQL must not be null");
+            throw new SQLException("SQL must not be null", "HY009");
         }
         this.originalSql = sql;
+        sql = JdbcEscapes.translate(sql);
         List<Integer> positions = findPlaceholders(sql);
         this.markedSql = markPlaceholders(sql, positions);
         int count = positions.size();
@@ -94,7 +89,7 @@ public class DBFPreparedStatement extends DBFStatement implements PreparedStatem
 
     /**
      * Offsets of the {@code ?} placeholders, skipping everything the lexer reads as one
-     * token: '...' and "..." strings (backslash escapes and doubled quotes), `name` and
+     * token: '...' and "..." strings (a doubled quote is an escaped quote), `name` and
      * [name] identifiers and #date# literals.
      */
     static List<Integer> findPlaceholders(String sql) {
@@ -136,10 +131,6 @@ public class DBFPreparedStatement extends DBFStatement implements PreparedStatem
         int n = sql.length();
         while (i < n) {
             char c = sql.charAt(i);
-            if (c == '\\') {
-                i += 2;
-                continue;
-            }
             if (c == quote) {
                 if (i + 1 < n && sql.charAt(i + 1) == quote) {
                     i += 2; // doubled quote = escaped quote
@@ -255,7 +246,7 @@ public class DBFPreparedStatement extends DBFStatement implements PreparedStatem
 
     @Override
     public void setDate(int parameterIndex, Date x, Calendar cal) throws SQLException {
-        setDate(parameterIndex, x);
+        setDate(parameterIndex, x == null || cal == null ? x : new Date(TypeConverter.toLocal(x, cal)));
     }
 
     @Override
@@ -265,7 +256,7 @@ public class DBFPreparedStatement extends DBFStatement implements PreparedStatem
 
     @Override
     public void setTime(int parameterIndex, Time x, Calendar cal) throws SQLException {
-        setTime(parameterIndex, x);
+        setTime(parameterIndex, x == null || cal == null ? x : new Time(TypeConverter.toLocal(x, cal)));
     }
 
     /** DBF date fields hold no time: a timestamp binds as its date. */
@@ -276,7 +267,7 @@ public class DBFPreparedStatement extends DBFStatement implements PreparedStatem
 
     @Override
     public void setTimestamp(int parameterIndex, Timestamp x, Calendar cal) throws SQLException {
-        setTimestamp(parameterIndex, x);
+        setTimestamp(parameterIndex, x == null || cal == null ? x : new Timestamp(TypeConverter.toLocal(x, cal)));
     }
 
     @Override
@@ -584,12 +575,48 @@ public class DBFPreparedStatement extends DBFStatement implements PreparedStatem
     }
 
     @Override
+    public long executeLargeUpdate() throws SQLException {
+        return executeUpdate();
+    }
+
+    // JDBC: the methods that take SQL text belong to Statement and must fail here.
+
+    private static SQLException sqlTextNotAllowed() {
+        return new SQLException("A PreparedStatement runs its own SQL; use the method without a String", "HY010");
+    }
+
+    @Override
+    public ResultSet executeQuery(String sql) throws SQLException {
+        throw sqlTextNotAllowed();
+    }
+
+    @Override
+    public int executeUpdate(String sql) throws SQLException {
+        throw sqlTextNotAllowed();
+    }
+
+    @Override
+    public boolean execute(String sql) throws SQLException {
+        throw sqlTextNotAllowed();
+    }
+
+    @Override
+    public void addBatch(String sql) throws SQLException {
+        throw sqlTextNotAllowed();
+    }
+
+    @Override
     public boolean execute() throws SQLException {
         checkClosed();
         requireAllSet();
         Object[] previous = ParameterBinding.bind(parameterValues.clone());
         try {
-            return super.execute(markedSql);
+            if (isSelect) {
+                super.executeQuery(markedSql);
+                return true;
+            }
+            super.executeUpdate(markedSql);
+            return false;
         } finally {
             ParameterBinding.restore(previous);
         }
@@ -616,9 +643,18 @@ public class DBFPreparedStatement extends DBFStatement implements PreparedStatem
             if (isInsert) {
                 return executeInsertBatch();
             }
+            if (isSelect) {
+                throw new BatchUpdateException("A SELECT cannot run in a batch", "07005", new int[0]);
+            }
             int[] results = new int[batchParameters.size()];
             for (int i = 0; i < batchParameters.size(); i++) {
-                results[i] = executeUpdateWith(batchParameters.get(i));
+                try {
+                    results[i] = executeUpdateWith(batchParameters.get(i));
+                } catch (SQLException e) {
+                    // the counts tell the caller which commands were already applied
+                    throw new BatchUpdateException("Batch command " + (i + 1) + " failed: " + e.getMessage(),
+                        e.getSQLState(), e.getErrorCode(), Arrays.copyOf(results, i), e);
+                }
             }
             return results;
         } finally {
@@ -631,49 +667,28 @@ public class DBFPreparedStatement extends DBFStatement implements PreparedStatem
      * once, then every parameter set is bound and all rows are written by one writer.
      */
     private int[] executeInsertBatch() throws SQLException {
-        Matcher m = INSERT_HEAD.matcher(markedSql);
-        int valuesEnd = markedSql.lastIndexOf(')');
-        if (!m.find() || valuesEnd < m.end()) {
-            throw new SQLException("Malformed INSERT statement: " + originalSql, "42000");
-        }
-        String tableName = m.group(1).trim();
-        String[] columns = null;
-        if (m.group(3) != null) {
-            columns = m.group(3).split(",");
-            for (int i = 0; i < columns.length; i++) {
-                columns[i] = columns[i].trim();
-            }
-        }
-        List<String> template = SqlText.splitCsvRespectingQuotes(markedSql.substring(m.end(), valuesEnd));
-
-        List<Object[]> rows = new ArrayList<>(batchParameters.size());
-        for (Object[] params : batchParameters) {
-            Object[] previous = ParameterBinding.bind(params);
-            try {
-                Object[] row = new Object[template.size()];
-                for (int i = 0; i < template.size(); i++) {
-                    row[i] = SqlLiterals.parseValue(template.get(i));
-                }
-                rows.add(row);
-            } finally {
-                ParameterBinding.restore(previous);
-            }
-        }
+        clearWarnings();
         lastGeneratedKeys.clear();
         try {
-            return new InsertExecutor(this).executeMappedInsert(tableName, columns, rows);
-        } catch (IOException e) {
-            throw SQLExceptionFactory.writeError("Batch insert", e);
+            return new InsertExecutor(this).executeBatch(markedSql, batchParameters);
+        } catch (SQLException e) {
+            // all rows are written together, so a failure means none was added
+            throw new BatchUpdateException("Batch insert failed: " + e.getMessage(),
+                e.getSQLState(), e.getErrorCode(), new int[0], e);
+        } catch (RuntimeException e) {
+            throw SQLExceptionFactory.internal(e);
         }
     }
 
     @Override
     public void clearBatch() throws SQLException {
+        checkClosed();
         batchParameters.clear();
     }
 
     @Override
     public void clearParameters() throws SQLException {
+        checkClosed();
         Arrays.fill(parameterValues, null);
         Arrays.fill(parameterSet, false);
         Arrays.fill(parameterTypes, Types.VARCHAR);

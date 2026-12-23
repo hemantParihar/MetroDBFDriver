@@ -45,8 +45,17 @@ public final class FunctionLibrary {
     public static Object call(String name, List<Object> args) throws SQLException {
         SqlFunction f = FUNCTIONS.get(name.toUpperCase(Locale.ROOT));
         if (f == null) {
-            throw new SQLException("Unknown function: " + name);
+            throw new SQLException("Unknown function: " + name, "42000");
         }
-        return f.call(name, args);
+        try {
+            return f.call(name, args);
+        } catch (FunctionArgs.NullArgumentException e) {
+            return null;
+        } catch (StringIndexOutOfBoundsException e) {
+            throw e; // a driver bug, not a missing argument
+        } catch (IndexOutOfBoundsException e) {
+            throw new SQLException("Wrong arguments for function " + name + " ("
+                + args.size() + " given)", "42000");
+        }
     }
 }

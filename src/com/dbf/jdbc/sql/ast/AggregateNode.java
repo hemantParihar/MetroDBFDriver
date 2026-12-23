@@ -13,7 +13,7 @@ public class AggregateNode extends ASTNode {
     
     public AggregateNode(String function, boolean distinct) {
         super(null);
-        this.function = function.toUpperCase();
+        this.function = function.toUpperCase(java.util.Locale.ROOT);
         this.distinct = distinct;
     }
     
