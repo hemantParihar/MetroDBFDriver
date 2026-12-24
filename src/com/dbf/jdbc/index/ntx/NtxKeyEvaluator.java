@@ -82,7 +82,7 @@ public final class NtxKeyEvaluator {
     private String evalString(String term, Function<String, Object> values, long recno) {
         term = term.trim(); // spaces inside brackets: TRIM( LF_NO )
         if (term.isEmpty()) {
-            return "";
+            return null;
         }
         // Quoted literal
         if ((term.startsWith("'") && term.endsWith("'"))
@@ -114,9 +114,6 @@ public final class NtxKeyEvaluator {
         String fn = call.name.toUpperCase(java.util.Locale.ROOT);
         List<String> a = call.args;
         switch (fn) {
-            case "RECNO":
-            case "RECN":
-                return Long.toString(recno);
             case "UPPER":
             case "UCASE": {
                 String s = evalString(a.get(0), values, recno);
@@ -145,6 +142,7 @@ public final class NtxKeyEvaluator {
                 String s = evalString(a.get(0), values, recno);
                 if (s == null) return null;
                 int start = (int) evalNumber(a.get(1), values, recno);
+                if (start < 1) return null; // counts from the end in Clipper
                 int len = a.size() > 2 ? (int) evalNumber(a.get(2), values, recno)
                                        : s.length() - start + 1;
                 int from = Math.max(0, start - 1);
@@ -156,16 +154,14 @@ public final class NtxKeyEvaluator {
                 if (v instanceof Date) {
                     return ((Date) v).toString().replace("-", ""); // YYYYMMDD
                 }
-                return null;
+                return v == null && isDate(a.get(0)) ? "        " : null; // a blank date
             }
-            case "YEAR":
-            case "MONTH":
-            case "DAY":
-                return Long.toString((long) evalNumber(call.raw, values, recno));
             case "STR": {
                 double n = evalNumber(a.get(0), values, recno);
-                int width = a.size() > 1 ? (int) constNumber(a.get(1)) : 10;
-                int dec = a.size() > 2 ? (int) constNumber(a.get(2)) : 0;
+                DbfField f = fieldsByName.get(a.get(0).trim().toUpperCase(java.util.Locale.ROOT));
+                if (a.size() == 1 && f == null) return null; // Clipper's default width varies
+                int width = a.size() > 1 ? (int) constNumber(a.get(1)) : f.getLength();
+                int dec = a.size() > 2 ? (int) constNumber(a.get(2)) : a.size() > 1 ? 0 : f.getDecimalCount();
                 return clipperStr(n, width, dec);
             }
             default:
@@ -190,9 +186,12 @@ public final class NtxKeyEvaluator {
                     int idx = fn.equals("YEAR") ? 0 : fn.equals("MONTH") ? 1 : 2;
                     return Integer.parseInt(p[idx]);
                 }
+                if (v != null || !isDate(call.args.get(0))) {
+                    throw new IllegalStateException("not a date: " + call.raw);
+                }
                 return 0;
             }
-            return 0;
+            throw new IllegalStateException("unsupported function: " + fn);
         }
         DbfField f = fieldsByName.get(term.toUpperCase(java.util.Locale.ROOT));
         if (f != null) {
@@ -218,17 +217,30 @@ public final class NtxKeyEvaluator {
         return constNumber(term);
     }
 
+    private boolean isDate(String name) {
+        DbfField f = fieldsByName.get(name.trim().toUpperCase(java.util.Locale.ROOT));
+        return f != null && Character.toUpperCase(f.getType()) == 'D';
+    }
+
+    /**
+     * Length Clipper gives the key: that of a blank record (0 if unsupported or empty).
+     */
+    int keyLength(String keyExpr) {
+        byte[] key = evaluate(keyExpr, name -> {
+            DbfField f = fieldsByName.get(name.toUpperCase(java.util.Locale.ROOT));
+            return f != null && Character.toUpperCase(f.getType()) == 'D' ? null : sampleValue(name);
+        }, 1);
+        return key == null ? 0 : key.length;
+    }
+
     private Object fieldValue(String name, Function<String, Object> values) {
         DbfField f = fieldsByName.get(name.trim().toUpperCase(java.util.Locale.ROOT));
         return f == null ? null : values.apply(f.getName());
     }
 
+    /** A number written in the expression; anything else makes the key unsupported. */
     private static double constNumber(String s) {
-        try {
-            return Double.parseDouble(s.trim());
-        } catch (NumberFormatException e) {
-            return 0;
-        }
+        return Double.parseDouble(s.trim());
     }
 
     /** Clipper STR(): right-justified, space-padded; '*' fill on overflow. */

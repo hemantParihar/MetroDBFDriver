@@ -102,6 +102,21 @@ public final class NtxWriter {
         }
     }
 
+    /** The 1024-byte header Clipper writes for a new plain index. */
+    static byte[] newHeader(String keyExpr, int keyLen) {
+        byte[] h = new byte[NtxIndex.PAGE_SIZE];
+        int maxItems = (NtxIndex.PAGE_SIZE - 2) / (keyLen + 10) - 1;
+        maxItems -= maxItems % 2; // Clipper uses an even number
+        putU16(h, 0, 6);
+        putU16(h, 12, keyLen + 8);
+        putU16(h, 14, keyLen);
+        putU16(h, 18, maxItems);
+        putU16(h, 20, maxItems / 2);
+        byte[] key = keyExpr.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+        System.arraycopy(key, 0, h, 22, key.length);
+        return h;
+    }
+
     // ==================== in-memory B-tree ====================
 
     private static final class Node {
@@ -142,7 +157,7 @@ public final class NtxWriter {
                 root = newRoot;
             }
         }
-        return entries.isEmpty() ? null : root;
+        return root; // no entries: one empty page, as Clipper writes (without it Clipper adds no keys)
     }
 
     private static Split insert(Node node, byte[] key, long recno, int maxItems) {

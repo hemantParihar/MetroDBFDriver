@@ -10,6 +10,17 @@ Release jars are always compiled with `--release 8` (they run on Java 8 to 25).
 
 ---
 
+## [1.5.0] - 2026-12-24
+
+### Added
+- `CREATE INDEX [IF NOT EXISTS] name ON table (column | key expression, ...)`, `DROP INDEX [IF EXISTS] name [ON table]`,
+  `REINDEX table` and `REINDEX INDEX name ON table` for Clipper `.NTX` files. The files match those of CA-Clipper 5.2e.
+
+### Fixed
+- `indexWrite=on`: a blank date in a `DTOS()` key stopped the index update, and `STR(field)` without a width used 10
+  instead of the field's width.
+- An index rebuilt for an empty table had no page, so Clipper would not add keys to it.
+
 ## [1.4.0] - 2026-12-23
 
 Robustness release: a wrong statement now fails with an error and changes nothing, where earlier versions

@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Locale;
 
 import com.dbf.jdbc.ddl.DdlExecutor;
+import com.dbf.jdbc.ddl.IndexDdlExecutor;
 import com.dbf.jdbc.dml.DeleteExecutor;
 import com.dbf.jdbc.dml.InsertExecutor;
 import com.dbf.jdbc.dml.UpdateExecutor;
@@ -208,9 +209,13 @@ public class DBFStatement implements Statement, StatementContext {
             case "DELETE":
                 return new DeleteExecutor(this).executeDelete(sql);
             case "CREATE":
-                return new DdlExecutor(this).executeCreateTable(sql);
+                return isIndexDdl(sql) ? new IndexDdlExecutor(this).executeCreateIndex(sql)
+                    : new DdlExecutor(this).executeCreateTable(sql);
             case "DROP":
-                return new DdlExecutor(this).executeDropTable(sql);
+                return isIndexDdl(sql) ? new IndexDdlExecutor(this).executeDropIndex(sql)
+                    : new DdlExecutor(this).executeDropTable(sql);
+            case "REINDEX":
+                return new IndexDdlExecutor(this).executeReindex(sql);
             case "ALTER":
                 return new DdlExecutor(this).executeAlterTable(sql);
             case "SELECT":
@@ -218,6 +223,13 @@ public class DBFStatement implements Statement, StatementContext {
             default:
                 throw new SQLException("Unsupported SQL statement: " + sql, "42000");
         }
+    }
+
+    /** True for CREATE [UNIQUE] INDEX and DROP INDEX. */
+    private static boolean isIndexDdl(String sql) {
+        String[] words = sql.trim().split("\\s+", 4);
+        return words.length > 1 && (words[1].equalsIgnoreCase("INDEX")
+            || words[1].equalsIgnoreCase("UNIQUE"));
     }
 
     /** First word of the statement, upper case ("" if none). */

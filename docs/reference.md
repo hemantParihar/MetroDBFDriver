@@ -158,6 +158,22 @@ The driver can read and maintain **Clipper `.NTX`** B-tree indexes that sit alon
 - **Writes** (`indexWrite=on`): `INSERT`/`UPDATE`/`DELETE` incrementally update every index the driver can safely maintain; an index it can't reproduce is left untouched, so REINDEX it in your xBase program. The driver compares the first 256 entries with the table before it trusts an index.
 - **Introspection**: `DatabaseMetaData.getIndexInfo(...)` lists each table's indexes, their columns and key expressions.
 
+**Creating and rebuilding indexes** (since 1.5.0):
+
+```sql
+CREATE INDEX PARTY1 ON PARTY (NAME);                         -- key: NAME
+CREATE INDEX PARTY2 ON PARTY (CITY, ID);                     -- key: CITY+STR(ID,6)
+CREATE INDEX PARTY3 ON PARTY (UPPER(NAME)+STR(RECNO(),9));   -- a Clipper key, stored as written
+REINDEX PARTY;                                               -- rebuild all indexes of the table
+REINDEX INDEX PARTY1 ON PARTY;                               -- rebuild one
+DROP INDEX PARTY1;
+```
+
+- The index is the file `PARTY1.ntx` in the data folder. Start the name with the table's name; `REINDEX` uses it to tell apart tables with the same columns.
+- Column types: character, numeric and date. `UNIQUE` and `DESC` are not supported.
+- `CREATE INDEX` waits for other programs' locks on the table. `REINDEX` also needs the index files closed in every other program; otherwise it fails and leaves them as they were.
+- A Clipper or Harbour program only updates the indexes it opens itself. If one changes the table without opening your index, run `REINDEX`.
+
 Index usage is **automatic** — you never name an index in SQL. The driver picks the most selective applicable index, and falls back to a full scan when none applies.
 
 ```java

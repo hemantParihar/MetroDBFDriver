@@ -130,6 +130,170 @@ public final class NtxMaintainer {
         return rebuildAll(folder, table, StandardCharsets.ISO_8859_1);
     }
 
+    // ==================== CREATE INDEX / REINDEX ====================
+
+    /** Longest key and key expression an NTX file can hold. */
+    private static final int MAX_KEY = 250;
+    private static final int MAX_EXPRESSION = 255;
+
+    /** The file of index {@code name} (any case), or null. */
+    public static File findIndex(String folder, String name) {
+        File[] found = new File(folder).listFiles((d, n) -> n.equalsIgnoreCase(name + ".ntx"));
+        return found == null || found.length == 0 ? null : found[0];
+    }
+
+    /** True if the index's key can be computed from the table's fields. */
+    public static boolean canIndex(File ntx, File dbf) throws IOException {
+        try (NtxIndex idx = NtxIndex.open(ntx.getPath());
+             DbfReader reader = new DbfReader(dbf.getPath(), StandardCharsets.ISO_8859_1)) {
+            return new NtxKeyEvaluator(reader.getHeader().getFields()).canEvaluate(idx.keyExpression(), 1);
+        }
+    }
+
+    /** Creates a new index file; the caller holds the table lock. Never overwrites a file. */
+    public static void create(File ntx, File dbf, String keyExpr) throws IOException {
+        Path temp = ntx.toPath().resolveSibling(ntx.getName() + ".tmp");
+        try (DbfReader reader = new DbfReader(dbf.getPath(), StandardCharsets.ISO_8859_1)) {
+            NtxKeyEvaluator evaluator = new NtxKeyEvaluator(reader.getHeader().getFields());
+            if (keyExpr.length() > MAX_EXPRESSION || !StandardCharsets.US_ASCII.newEncoder().canEncode(keyExpr)) {
+                throw new IOException("the key expression is too long or has special characters: " + keyExpr);
+            }
+            if (!evaluator.canEvaluate(keyExpr, 1) || usesSqlOnlyNames(keyExpr)) {
+                throw new IOException("this key expression is not supported: " + keyExpr);
+            }
+            int length = evaluator.keyLength(keyExpr);
+            if (length < 1 || length > MAX_KEY) {
+                throw new IOException("the key is " + length + " characters long for a blank record; it must be 1 to "
+                    + MAX_KEY + ": " + keyExpr);
+            }
+            List<NtxWriter.Entry> entries = sortedEntries(reader, evaluator, keyExpr, length);
+            NtxWriter.rebuild(NtxWriter.newHeader(keyExpr, length), temp.toString(), entries);
+            if (!verifyFull(temp.toString(), entries)) {
+                throw new IOException("the new index failed its check");
+            }
+            Files.move(temp, ntx.toPath()); // fails if the file has appeared meanwhile
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+    }
+
+    /** UCASE and LCASE exist in SQL but not in Clipper, which could not open such an index. */
+    private static boolean usesSqlOnlyNames(String keyExpr) {
+        return java.util.regex.Pattern.compile("(?i)\\b[UL]CASE\\s*\\(").matcher(keyExpr).find();
+    }
+
+    /**
+     * Rebuilds the table's indexes, or just {@code only}. The caller holds the table lock. An
+     * index is the table's if its key fits the table's fields and either its entries match the
+     * table or its name starts with the table's name -- unless another table fits it better.
+     */
+    public static Report reindex(String folder, String table, File only) {
+        Report report = new Report();
+        File dbf = resolveDbf(folder, table);
+        File[] files = only != null ? new File[] { only }
+            : new File(folder).listFiles((d, n) -> n.toLowerCase(java.util.Locale.ROOT).endsWith(".ntx"));
+        if (dbf == null || files == null) {
+            return report;
+        }
+        java.util.Arrays.sort(files);
+        try (DbfReader reader = new DbfReader(dbf.getPath(), StandardCharsets.ISO_8859_1)) {
+            NtxKeyEvaluator evaluator = new NtxKeyEvaluator(reader.getHeader().getFields());
+            for (File ntx : files) {
+                try {
+                    String keyExpr;
+                    boolean plain;
+                    try (NtxIndex idx = NtxIndex.open(ntx.getPath())) {
+                        keyExpr = idx.keyExpression();
+                        plain = idx.isPlain();
+                    }
+                    boolean named = isNamedAfter(ntx, dbf);
+                    if (!evaluator.canEvaluate(keyExpr, 1)) {
+                        if (named && ownerByName(folder, ntx).equals(dbf)) {
+                            report.skipped.add(ntx.getName() + ": its key is not supported: " + keyExpr);
+                        }
+                    } else if (only == null && !isOwn(folder, ntx, dbf, named)) {
+                        continue; // another table's index
+                    } else if (!plain) {
+                        report.skipped.add(ntx.getName() + ": UNIQUE/DESCENDING/FOR indexes are not supported");
+                    } else if (rebuildExclusive(ntx, reader, evaluator, keyExpr)) {
+                        report.updated.add(ntx.getName());
+                    } else {
+                        report.failed.add(ntx.getName() + ": in use by another program");
+                    }
+                } catch (IOException | RuntimeException e) {
+                    if (only != null || isNamedAfter(ntx, dbf)) {
+                        report.failed.add(ntx.getName() + ": " + e.getMessage());
+                    }
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            report.failed.add(table + ": " + e.getMessage());
+        }
+        return report;
+    }
+
+    private static boolean isOwn(String folder, File ntx, File dbf, boolean named) {
+        boolean fits = fits(ntx, dbf);
+        if (!fits && !named) {
+            return false;
+        }
+        File[] tables = tables(folder);
+        for (File other : tables) {
+            if (!other.equals(dbf) && fits(ntx, other)
+                    && (!fits || ownerByName(folder, ntx).equals(other))) {
+                return false;
+            }
+        }
+        return fits || ownerByName(folder, ntx).equals(dbf);
+    }
+
+    /** True if the index has entries and most of those sampled match the table. */
+    private static boolean fits(File ntx, File dbf) {
+        try (NtxIndex idx = NtxIndex.open(ntx.getPath());
+             DbfReader reader = new DbfReader(dbf.getPath(), StandardCharsets.ISO_8859_1)) {
+            NtxKeyEvaluator evaluator = new NtxKeyEvaluator(reader.getHeader().getFields());
+            if (idx.seekPrefix(new byte[0], 1).isEmpty() || !evaluator.canEvaluate(idx.keyExpression(), 1)) {
+                return false;
+            }
+            return sampleFit(idx, reader, evaluator, idx.keyExpression(), new HashSet<>(), null,
+                recno -> null) != Fit.FOREIGN;
+        } catch (IOException | RuntimeException e) {
+            return false; // unreadable file or damaged tree
+        }
+    }
+
+    private static boolean isNamedAfter(File ntx, File dbf) {
+        String table = dbf.getName().substring(0, dbf.getName().length() - 4);
+        return ntx.getName().regionMatches(true, 0, table, 0, table.length());
+    }
+
+    /** The table with the longest name the index name starts with (SALESD1 -> SALESD, not SALES). */
+    private static File ownerByName(String folder, File ntx) {
+        File best = new File("");
+        for (File t : tables(folder)) {
+            if (isNamedAfter(ntx, t) && t.getName().length() > best.getName().length()) {
+                best = t;
+            }
+        }
+        return best;
+    }
+
+    private static File[] tables(String folder) {
+        File[] t = new File(folder).listFiles((d, n) -> n.toLowerCase(java.util.Locale.ROOT).endsWith(".dbf"));
+        return t == null ? new File[0] : t;
+    }
+
+    /** The table's keys, cut or padded to the key length, in Clipper's order (equal keys by RECNO). */
+    private static List<NtxWriter.Entry> sortedEntries(DbfReader reader, NtxKeyEvaluator evaluator,
+            String keyExpr, int length) throws IOException {
+        List<NtxWriter.Entry> entries = new ArrayList<>();
+        for (NtxWriter.Entry e : computeEntries(reader, evaluator, keyExpr)) {
+            entries.add(new NtxWriter.Entry(padTo(e.key, length), e.recno));
+        }
+        entries.sort((a, b) -> NtxWriter.compare(a.key, b.key));
+        return entries;
+    }
+
     // ==================== driver ====================
 
     private enum Mode { INSERT, UPDATE, REBUILD }
@@ -422,8 +586,8 @@ public final class NtxMaintainer {
             if (hb.hasRemaining()) {
                 return false;
             }
-            List<NtxWriter.Entry> entries = computeEntries(reader, evaluator, keyExpr);
-            entries.sort((a, b) -> NtxWriter.compare(a.key, b.key));
+            int length = (hb.get(14) & 0xFF) | ((hb.get(15) & 0xFF) << 8);
+            List<NtxWriter.Entry> entries = sortedEntries(reader, evaluator, keyExpr, length);
             NtxWriter.rebuild(hb.array(), temp.toString(), entries);
             if (!verifyFull(temp.toString(), entries)) {
                 return false;
@@ -623,7 +787,7 @@ public final class NtxMaintainer {
         }
     }
 
-    static File resolveDbf(String folder, String table) {
+    public static File resolveDbf(String folder, String table) {
         File dbf = new File(folder, table + ".DBF");
         if (dbf.exists()) {
             return dbf;
