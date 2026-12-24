@@ -221,7 +221,8 @@ public class QueryPlanner extends StatementComponent {
             }
             match = NtxPlanner.plan(connection.getPath(), table,
                 fields, selectNode.getWhere().getCondition(),
-                selectNode.getOrderBy(), limit, maxHits, connection.getLockTimeout());
+                selectNode.getOrderBy(), limit, maxHits, connection.getLockTimeout(),
+                reader.getCharset());
             if (System.getProperty("dbf.indexDebug") != null) {
                 System.err.println("[indexDebug] table=" + table + " match="
                     + (match == null ? "none"
@@ -314,6 +315,7 @@ public class QueryPlanner extends StatementComponent {
         java.util.Set<String> neededColumns = collectNeededColumnNames(selectNode);
 
         RowStream stream;
+        StreamingTableScanOperator baseScan = null;
         boolean baseIsSubquery = selectNode.getFrom().isSubquery();
         if (baseIsSubquery) {
             // Derived table as the FROM source: build its pipeline and expose its
@@ -323,8 +325,7 @@ public class QueryPlanner extends StatementComponent {
             stream = new AliasQualifierStream(sub, baseAlias);
             appendStreamFields(stream, combinedFields);
         } else {
-            StreamingTableScanOperator baseScan =
-                new StreamingTableScanOperator(reader, baseTable, baseAlias, neededColumns);
+            baseScan = new StreamingTableScanOperator(reader, baseTable, baseAlias, neededColumns);
             stream = baseScan;
             combinedFields.addAll(baseScan.getSourceFields());
         }
@@ -346,8 +347,10 @@ public class QueryPlanner extends StatementComponent {
                 }
             }
             if (!pushable.isEmpty()) {
-                stream = new ExpressionFilterOperator(stream, andAll(pushable));
+                baseScan.setFilter(andAll(pushable));
             }
+        } else if (baseScan != null && selectNode.getWhere() != null) {
+            baseScan.setFilter(selectNode.getWhere().getCondition());
         }
 
         for (JoinNode join : selectNode.getJoins()) {

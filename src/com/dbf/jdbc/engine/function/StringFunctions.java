@@ -31,7 +31,9 @@ final class StringFunctions {
         SqlFunction lower = (name, args) -> args.get(0) == null ? null : str(args.get(0)).toLowerCase(java.util.Locale.ROOT);
         r.put("LOWER", lower);
         r.put("LCASE", lower);
-        SqlFunction trim = (name, args) -> args.get(0) == null ? null : str(args.get(0)).trim();
+        // As in Jet, only spaces are removed; a Tab or Enter is data and stays
+        SqlFunction trim = (name, args) -> args.get(0) == null ? null
+            : stripLeading(stripTrailing(str(args.get(0))));
         r.put("TRIM", trim);
         r.put("ALLTRIM", trim);
         r.put("LTRIM", (name, args) -> args.get(0) == null ? null : stripLeading(str(args.get(0))));

@@ -27,6 +27,7 @@ public class ProjectedReaderStream implements RowStream, FieldAwareStream {
     private final List<DbfField> projectedFields;
     // Column pruning: decode only the output + WHERE columns; null = decode all.
     private final boolean[] neededColumns;
+    private final boolean[] whereColumns;
 
     public ProjectedReaderStream(DbfReader reader, SelectNode selectNode) throws SQLException {
         this.reader = reader;
@@ -36,6 +37,8 @@ public class ProjectedReaderStream implements RowStream, FieldAwareStream {
             ? new FilterEngine(selectNode.getWhere().getCondition(), fields)
             : null;
         this.neededColumns = computeNeeded(fields, selectNode, projector);
+        this.whereColumns = filter == null ? null
+            : columnsOf(fields, selectNode.getWhere().getCondition());
 
         List<String> labels = projector.getColumnLabels();
         this.columnNames = labels.toArray(new String[0]);
@@ -73,21 +76,12 @@ public class ProjectedReaderStream implements RowStream, FieldAwareStream {
         while (reader.next()) {
             if (reader.isDeleted()) continue;
 
-            Object[] fullRow;
-            if (neededColumns != null) {
-                fullRow = reader.getCurrentRowPruned(neededColumns);
-            } else {
-                List<DbfField> fields = reader.getHeader().getFields();
-                fullRow = new Object[fields.size()];
-                for (int i = 0; i < fields.size(); i++) {
-                    fullRow[i] = reader.getValue(i);
-                }
-            }
+            Object[] fullRow = filter == null
+                ? reader.getCurrentRowPruned(neededColumns)
+                : reader.getCurrentRowIf(filter::matches, whereColumns, neededColumns);
+            if (fullRow == null) continue;
 
-            int recno = reader.getCurrentRecord() + 1;
-            if (filter != null && !filter.matches(fullRow, recno)) continue;
-
-            return projector.projectRow(fullRow, recno);
+            return projector.projectRow(fullRow, reader.getCurrentRecord() + 1);
         }
         return null;
     }
@@ -128,6 +122,21 @@ public class ProjectedReaderStream implements RowStream, FieldAwareStream {
             }
         }
         return needed;
+    }
+
+    /** Mask of the columns {@code condition} reads; null if one of them is not in the table. */
+    public static boolean[] columnsOf(List<DbfField> fields, ExpressionNode condition) {
+        java.util.Set<String> names = new java.util.HashSet<>();
+        collectColumnNames(condition, names);
+        boolean[] mask = new boolean[fields.size()];
+        for (String name : names) {
+            int idx = indexOfField(fields, name);
+            if (idx < 0) {
+                return null;
+            }
+            mask[idx] = true;
+        }
+        return mask;
     }
 
     private static int indexOfField(List<DbfField> fields, String name) {

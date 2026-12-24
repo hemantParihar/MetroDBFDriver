@@ -123,7 +123,7 @@ public final class NtxUpdater implements Closeable {
         long off = rootOffset;
         while (true) {
             Node node = readNode(off);
-            int pos = lowerBound(node.keys, key);
+            int pos = upperBound(node.keys, key);
             path.add(new Frame(off, node, pos));
             if (node.leaf) {
                 break;
@@ -586,6 +586,21 @@ public final class NtxUpdater implements Closeable {
             k[i] = ' ';
         }
         return k;
+    }
+
+    /** First index whose key is greater: as in Clipper, a new entry goes after equal keys. */
+    private static int upperBound(List<byte[]> keys, byte[] key) {
+        int lo = 0;
+        int hi = keys.size();
+        while (lo < hi) {
+            int m = (lo + hi) >>> 1;
+            if (NtxWriter.compare(keys.get(m), key) <= 0) {
+                lo = m + 1;
+            } else {
+                hi = m;
+            }
+        }
+        return lo;
     }
 
     private static int lowerBound(List<byte[]> keys, byte[] key) {

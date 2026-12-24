@@ -24,6 +24,9 @@ public class StreamingTableScanOperator implements RowStream {
     // When non-null, only these field positions are decoded (column pruning);
     // the rest are left null. Row width/indexes are unchanged.
     private final boolean[] neededColumns;
+    // Optional WHERE applied at the scan (see setFilter)
+    private DbfReader.RowTest filter;
+    private boolean[] filterColumns;
 
     public StreamingTableScanOperator(DbfReader reader, String tableName, String alias) {
         this(reader, tableName, alias, null);
@@ -62,6 +65,17 @@ public class StreamingTableScanOperator implements RowStream {
         this.neededColumns = needed;
     }
 
+    /**
+     * Returns only rows that satisfy {@code condition}, which may refer to this table alone.
+     * The other columns are decoded just for those rows.
+     */
+    public void setFilter(com.dbf.jdbc.sql.ast.ExpressionNode condition) {
+        com.dbf.jdbc.engine.expr.RowExpressionEvaluator evaluator =
+            new com.dbf.jdbc.engine.expr.RowExpressionEvaluator(columnNames);
+        this.filter = (row, recno) -> evaluator.matches(condition, row, recno);
+        this.filterColumns = ProjectedReaderStream.columnsOf(sourceFields, condition);
+    }
+
     /** Source DBF field definitions, in column order (for type metadata). */
     public List<DbfField> getSourceFields() {
         return sourceFields;
@@ -79,14 +93,11 @@ public class StreamingTableScanOperator implements RowStream {
         while (reader.next()) {
             if (reader.isDeleted()) continue;
 
-            if (neededColumns != null) {
-                return reader.getCurrentRowPruned(neededColumns);
+            Object[] row = filter == null ? reader.getCurrentRowPruned(neededColumns)
+                : reader.getCurrentRowIf(filter, filterColumns, neededColumns);
+            if (row != null) {
+                return row;
             }
-            Object[] row = new Object[columnNames.length];
-            for (int i = 0; i < columnNames.length; i++) {
-                row[i] = reader.getValue(i);
-            }
-            return row;
         }
 
         hasNextRow = false;

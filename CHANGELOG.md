@@ -31,6 +31,14 @@ sometimes guessed. **Read "Behaviour changes" before upgrading.**
 - `RECNO()` in sorted or computed selects was NULL.
 - Derived tables (`FROM (SELECT ...)`): `TOP n` was ignored, a WHERE on a column not selected returned no rows,
   and `setMaxRows` cut the inner query.
+- `indexWrite=on`: index keys are now byte-for-byte those of CA-Clipper 5.2e and Harbour. Characters above 127
+  were stored as `?`; `LTRIM`/`ALLTRIM` keys with a Tab or Enter were wrong; a row whose key equals existing
+  ones now goes after them. Indexes written by an earlier version with such data need a REINDEX.
+- `indexWrite=on`: an index whose key has spaces inside brackets, such as `Trim( LF_NO )` in METRO's
+  `MASTER2.NTX`, was silently not updated. Such an index needs one REINDEX.
+- `indexRead=on` could miss rows: `TRIM(F)='x'` with leading spaces, `UPPER(F)='X'` on a key without UPPER,
+  an index of another table with the same field names, an index seen to be outdated (its first 256 entries are checked), and `TOP n` over deleted rows.
+  Such searches now use a fitting index or scan the table.
 - `BigDecimal` values are read and written exactly; numbers such as 99999999999 no longer wrap in functions.
 
 ### Added
@@ -46,7 +54,12 @@ sometimes guessed. **Read "Behaviour changes" before upgrading.**
 - Backslash in a string literal is an ordinary character.
 - A decimal written to a whole-number column is rounded, not truncated.
 - `TOP n PERCENT`, unquoted text in `VALUES`, and unknown `lockScheme`/boolean option values are rejected.
+- `TRIM`, `ALLTRIM`, `LTRIM` and `RTRIM` remove spaces only, as Jet does; a Tab or Enter in the text stays.
 - Removed the unused internal class `result.RowMapper`.
+
+### Performance
+- The WHERE is checked before the other columns are decoded, so `SELECT *` searches that find few rows in a
+  wide table are several times faster.
 
 ---
 

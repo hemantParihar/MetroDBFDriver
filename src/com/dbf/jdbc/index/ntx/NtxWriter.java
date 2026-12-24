@@ -146,7 +146,7 @@ public final class NtxWriter {
     }
 
     private static Split insert(Node node, byte[] key, long recno, int maxItems) {
-        int pos = lowerBound(node.keys, key);
+        int pos = upperBound(node.keys, key);
         if (node.leaf) {
             node.keys.add(pos, key);
             node.recnos.add(pos, recno);
@@ -185,13 +185,13 @@ public final class NtxWriter {
         return new Split(midKey, midRecno, right);
     }
 
-    /** First index whose key is >= the given key (unsigned byte comparison). */
-    private static int lowerBound(List<byte[]> keys, byte[] key) {
+    /** First index whose key is greater: as in Clipper, a new entry goes after equal keys. */
+    private static int upperBound(List<byte[]> keys, byte[] key) {
         int lo = 0;
         int hi = keys.size();
         while (lo < hi) {
             int m = (lo + hi) >>> 1;
-            if (compare(keys.get(m), key) < 0) {
+            if (compare(keys.get(m), key) <= 0) {
                 lo = m + 1;
             } else {
                 hi = m;

@@ -220,6 +220,8 @@ Tables are written in **dBASE III+** format. Column names follow xBase rules (â‰
 
 **String:** `UPPER`/`UCASE`, `LOWER`/`LCASE`, `TRIM`/`ALLTRIM`, `LTRIM`, `RTRIM`, `LEN`/`LENGTH`, `CHAR_LENGTH`/`CHARACTER_LENGTH`, `OCTET_LENGTH`, `LEFT`, `RIGHT`, `SUBSTR`/`SUBSTRING`, `CONCAT`, `REPLACE`, `LPAD`, `RPAD`, `REPEAT`, `SPACE`, `REVERSE`, `ASCII`, `CHR`/`CHAR`, `INITCAP`, `LOCATE(sub,str[,start])`, `INSTR(str,sub)`, `POSITION(sub,str)`, `STR`, `VAL`
 
+The trim functions remove spaces only; a Tab or Enter stays (as in Jet).
+
 **Numeric:** `ABS`, `ROUND`, `INT`, `MOD`, `CEIL`/`CEILING`, `FLOOR`, `POWER`/`POW`, `SQRT`, `EXP`, `LN`, `LOG`, `LOG10`, `SIGN`, `TRUNC`/`TRUNCATE`, `PI`, `RAND`/`RANDOM`
 
 **Date/time:** `YEAR`, `MONTH`, `DAY`, `HOUR`, `MINUTE`, `SECOND`, `CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP`, `NOW`, `DATEDIFF(d1,d2)`, `DATEADD(date,days)`, `DAYOFWEEK`, `DAYOFYEAR`, `QUARTER`, `WEEK`, `LAST_DAY`, `MONTHNAME`, `DAYNAME`, `TO_DATE`

@@ -2,6 +2,7 @@ package com.dbf.jdbc.index.ntx;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -13,6 +14,7 @@ import com.dbf.jdbc.sql.ast.ExpressionNode;
 import com.dbf.jdbc.sql.ast.OrderByNode;
 import com.dbf.jdbc.sql.parser.TokenType;
 import com.dbf.jdbc.storage.DbfField;
+import com.dbf.jdbc.storage.DbfReader;
 
 /**
  * Decides whether a single-table WHERE clause can be answered by seeking a
@@ -77,7 +79,8 @@ public final class NtxPlanner {
      */
     public static Match plan(String folder, String tableName, List<DbfField> fields,
             ExpressionNode where, OrderByNode orderBy, int limit, int maxHits) {
-        return plan(folder, tableName, fields, where, orderBy, limit, maxHits, 10_000);
+        return plan(folder, tableName, fields, where, orderBy, limit, maxHits, 10_000,
+            StandardCharsets.ISO_8859_1);
     }
 
     /**
@@ -88,13 +91,17 @@ public final class NtxPlanner {
      */
     public static Match plan(String folder, String tableName, List<DbfField> fields,
             ExpressionNode where, OrderByNode orderBy, int limit, int maxHits,
-            long lockTimeoutMs) {
+            long lockTimeoutMs, Charset charset) {
         if (where == null) {
             return null;
         }
         List<ExpressionNode> conjuncts = new ArrayList<>();
         collectConjuncts(where, conjuncts);
 
+        File dbf = NtxMaintainer.resolveDbf(folder, tableName);
+        if (dbf == null) {
+            return null;
+        }
         Match best = null;
         for (File ntx : ntxFilesFor(folder, tableName, fields)) {
             // Shared index lock (Harbour hb_ntxIndexLockRead): never walk a tree
@@ -108,7 +115,7 @@ public final class NtxPlanner {
                 if (terms.isEmpty()) {
                     continue;
                 }
-                PrefixPlan pp = buildPrefix(terms, conjuncts);
+                PrefixPlan pp = buildPrefix(terms, conjuncts, charset);
                 if (pp == null) {
                     continue;
                 }
@@ -116,10 +123,14 @@ public final class NtxPlanner {
                 // Fast path: index order satisfies ORDER BY, WHERE fully covered,
                 // and a row cap exists -> read just the first `limit` in order.
                 boolean fullyCovers =
-                    pp.pinnedEqualityCount + (pp.likeUsed ? 1 : 0) == conjuncts.size();
+                    pp.pinnedEqualityCount + (pp.likeUsed ? 1 : 0) == conjuncts.size()
+                    && sameCase(conjuncts, terms);
                 boolean ordered = orderSatisfiedBy(terms, pp.pinnedEqualityCount, orderBy);
                 if (ordered && fullyCovers && limit > 0) {
-                    List<Long> recnos = idx.seekPrefix(pp.prefix, limit);
+                    List<Long> recnos = firstLive(idx, pp.prefix, limit, dbf);
+                    if (!agrees(idx, ntx, dbf)) {
+                        continue;
+                    }
                     return new Match(ntx.getName(), idx.keyExpression(), recnos, true);
                 }
 
@@ -129,7 +140,7 @@ public final class NtxPlanner {
                 if (maxHits > 0 && recnos.size() > maxHits) {
                     continue;
                 }
-                if (best == null || recnos.size() < best.recnos.size()) {
+                if ((best == null || recnos.size() < best.recnos.size()) && agrees(idx, ntx, dbf)) {
                     best = new Match(ntx.getName(), idx.keyExpression(), recnos, false);
                 }
             } catch (IOException | RuntimeException e) {
@@ -137,6 +148,52 @@ public final class NtxPlanner {
             }
         }
         return best;
+    }
+
+    /**
+     * True if the index matches this table. METRO folders hold tables with the same field
+     * names, so another table's index can look usable; an outdated one would miss rows.
+     */
+    private static boolean agrees(NtxIndex idx, File ntx, File dbf) throws IOException {
+        String files = ntx.getPath() + "|" + dbf.getPath();
+        String state = ntx.length() + "|" + ntx.lastModified() + "|" + dbf.length() + "|"
+            + dbf.lastModified();
+        String known = VERDICTS.get(files);
+        if (known != null && known.substring(1).equals(state)) {
+            return known.charAt(0) == 'Y';
+        }
+        boolean fits;
+        try (DbfReader reader = new DbfReader(dbf.getPath(), StandardCharsets.ISO_8859_1)) {
+            fits = NtxMaintainer.isCurrent(idx, reader);
+        }
+        if (VERDICTS.size() >= 1000) {
+            VERDICTS.clear();
+        }
+        VERDICTS.put(files, (fits ? "Y" : "N") + state);
+        return fits;
+    }
+
+    /** Answers of {@link #agrees}, valid while size and time of both files stay the same. */
+    private static final java.util.Map<String, String> VERDICTS =
+        new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Enough leading hits to hold {@code limit} records that are not deleted (indexes keep those). */
+    private static List<Long> firstLive(NtxIndex idx, byte[] prefix, int limit, File dbf)
+            throws IOException {
+        try (DbfReader reader = new DbfReader(dbf.getPath(), StandardCharsets.ISO_8859_1)) {
+            for (long ask = limit; ; ask = Math.min(Integer.MAX_VALUE, ask * 4)) {
+                List<Long> recnos = idx.seekPrefix(prefix, (int) ask);
+                int live = 0;
+                for (long recno : recnos) {
+                    if (reader.absolute((int) recno) && !reader.isDeleted()) {
+                        live++;
+                    }
+                }
+                if (live >= limit || recnos.size() < ask) {
+                    return recnos;
+                }
+            }
+        }
     }
 
     /**
@@ -365,31 +422,34 @@ public final class NtxPlanner {
     }
 
     /** Builds the seek prefix by pinning leading key terms from the WHERE. */
-    private static PrefixPlan buildPrefix(List<KeyTerm> terms, List<ExpressionNode> conjuncts) {
-        StringBuilder prefix = new StringBuilder();
+    private static PrefixPlan buildPrefix(List<KeyTerm> terms, List<ExpressionNode> conjuncts,
+            Charset charset) {
+        java.io.ByteArrayOutputStream prefix = new java.io.ByteArrayOutputStream();
         int pinnedEqualityCount = 0;
         boolean likeUsed = false;
         for (KeyTerm term : terms) {
-            String eq = equalityValue(conjuncts, term.field);
+            String eq = equalityValue(conjuncts, term);
             if (eq != null) {
-                String v = term.upper ? eq.toUpperCase(java.util.Locale.ROOT) : eq;
-                prefix.append(pad(v, term.length));
+                byte[] key = keyBytes(eq, term, charset);
+                if (key == null) {
+                    break;
+                }
+                for (int i = 0; i < term.length; i++) {
+                    prefix.write(i < key.length ? key[i] : ' ');
+                }
                 pinnedEqualityCount++;
                 continue; // whole field pinned; carry on to the next term
             }
-            String like = likePrefix(conjuncts, term.field);
-            if (like != null) {
-                prefix.append(term.upper ? like.toUpperCase(java.util.Locale.ROOT) : like);
+            String like = likePrefix(conjuncts, term);
+            byte[] key = like == null ? null : keyBytes(like, term, charset);
+            if (key != null) {
+                prefix.write(key, 0, key.length);
                 likeUsed = true;
-                break; // partial pin -> cannot pin any later term
             }
-            break; // this term is unconstrained -> stop here
+            break; // partial or no pin -> cannot pin any later term
         }
-        if (prefix.length() == 0) {
-            return null;
-        }
-        return new PrefixPlan(prefix.toString().getBytes(StandardCharsets.ISO_8859_1),
-            pinnedEqualityCount, likeUsed);
+        return prefix.size() == 0 ? null
+            : new PrefixPlan(prefix.toByteArray(), pinnedEqualityCount, likeUsed);
     }
 
     // ==================== WHERE matching ====================
@@ -406,16 +466,16 @@ public final class NtxPlanner {
         }
     }
 
-    /** Literal value of a {@code field = 'literal'} (or {@code UPPER(field)=...}) conjunct. */
-    private static String equalityValue(List<ExpressionNode> conjuncts, String field) {
+    /** The text of a {@code term = 'literal'} conjunct that a seek on this key term can answer. */
+    private static String equalityValue(List<ExpressionNode> conjuncts, KeyTerm term) {
         for (ExpressionNode c : conjuncts) {
             if (c.getType() != TokenType.EQ) {
                 continue;
             }
-            if (refersToField(c.getLeft(), field) && isLiteral(c.getRight())) {
+            if (seekable(c.getLeft(), term) && isText(c.getRight())) {
                 return literalString(c.getRight());
             }
-            if (refersToField(c.getRight(), field) && isLiteral(c.getLeft())) {
+            if (seekable(c.getRight(), term) && isText(c.getLeft())) {
                 return literalString(c.getLeft());
             }
         }
@@ -423,15 +483,15 @@ public final class NtxPlanner {
     }
 
     /**
-     * Prefix of a {@code field LIKE 'p%'} conjunct (or wrapped in UPPER/UCASE),
-     * i.e. a pattern with a single trailing {@code %} and no other wildcards.
+     * Prefix of a {@code term LIKE 'p%'} conjunct, i.e. a pattern with a single trailing
+     * {@code %} and no other wildcards.
      */
-    private static String likePrefix(List<ExpressionNode> conjuncts, String field) {
+    private static String likePrefix(List<ExpressionNode> conjuncts, KeyTerm term) {
         for (ExpressionNode c : conjuncts) {
             if (c.getType() != TokenType.LIKE) {
                 continue;
             }
-            if (!refersToField(c.getLeft(), field) || !isLiteral(c.getRight())) {
+            if (!seekable(c.getLeft(), term) || !isText(c.getRight())) {
                 continue;
             }
             String pat = literalString(c.getRight());
@@ -447,23 +507,42 @@ public final class NtxPlanner {
         return null;
     }
 
-    /** True if the node references {@code field}, possibly via UPPER()/UCASE()/TRIM(). */
-    private static boolean refersToField(ExpressionNode node, String field) {
-        if (node == null) {
-            return false;
+    /**
+     * True if every row where {@code node} equals (or starts with) a text is found under that
+     * text in the index: the field itself, RTRIM(field), and on an UPPER() key also
+     * UPPER(field). Not TRIM or LTRIM (a value with leading spaces is stored elsewhere in the
+     * index), nor UPPER(field) on a plain key (it also matches lower-case values).
+     */
+    private static boolean seekable(ExpressionNode node, KeyTerm term) {
+        if (node != null && term.upper && isCall(node, "UPPER", "UCASE")) {
+            node = node.getArguments().get(0);
         }
-        if (node.isColumn()) {
-            return field.equalsIgnoreCase(node.getColumnName());
+        if (node != null && isCall(node, "RTRIM", "RTRIM")) {
+            node = node.getArguments().get(0);
         }
-        if (node.isFunction() && node.getArguments() != null
-                && node.getArguments().size() == 1) {
-            return refersToField(node.getArguments().get(0), field);
-        }
-        return false;
+        return node != null && node.isColumn() && term.field.equalsIgnoreCase(node.getColumnName());
     }
 
-    private static boolean isLiteral(ExpressionNode node) {
-        return node != null && node.isLiteral();
+    /** True if every conjunct compares like the key does, so index hits need no further test. */
+    private static boolean sameCase(List<ExpressionNode> conjuncts, List<KeyTerm> terms) {
+        for (ExpressionNode c : conjuncts) {
+            ExpressionNode side = isText(c.getRight()) ? c.getLeft() : c.getRight();
+            for (KeyTerm t : terms) {
+                if (t.upper && seekable(side, t) && !isCall(side, "UPPER", "UCASE")) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean isCall(ExpressionNode node, String name, String alias) {
+        return node.isFunction() && node.getArguments() != null && node.getArguments().size() == 1
+            && (name.equalsIgnoreCase(node.getFunctionName()) || alias.equalsIgnoreCase(node.getFunctionName()));
+    }
+
+    private static boolean isText(ExpressionNode node) {
+        return node != null && node.isLiteral() && node.getType() == TokenType.STRING;
     }
 
     private static String literalString(ExpressionNode node) {
@@ -472,6 +551,23 @@ public final class NtxPlanner {
             return v.toString();
         }
         return node.getValue();
+    }
+
+    /**
+     * The bytes {@code text} has in an index key, or null if a seek cannot stand in for the
+     * comparison: text the charset cannot store, or an accented letter on an UPPER() key
+     * (Clipper's UPPER leaves it alone, SQL's does not).
+     */
+    private static byte[] keyBytes(String text, KeyTerm term, Charset charset) {
+        for (int i = 0; term.upper && i < text.length(); i++) {
+            if (text.charAt(i) > 127) {
+                return null;
+            }
+        }
+        if (!charset.newEncoder().canEncode(text)) {
+            return null;
+        }
+        return (term.upper ? NtxKeyEvaluator.upper(text) : text).getBytes(charset);
     }
 
     // ==================== helpers ====================
@@ -519,17 +615,6 @@ public final class NtxPlanner {
         }
         String id = t.substring(0, i).trim();
         return id.isEmpty() ? null : id;
-    }
-
-    private static String pad(String value, int width) {
-        if (value.length() >= width) {
-            return value.substring(0, width);
-        }
-        StringBuilder sb = new StringBuilder(value);
-        while (sb.length() < width) {
-            sb.append(' ');
-        }
-        return sb.toString();
     }
 
     private static List<String> splitTopLevel(String expr, char sep) {

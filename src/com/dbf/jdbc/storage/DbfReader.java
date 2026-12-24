@@ -158,11 +158,17 @@ public class DbfReader implements Closeable {
         return getValue(field.getPosition() - 1);
     }
 
+    /** Charset of the text fields. */
+    public Charset getCharset() {
+        return charset;
+    }
+
     /**
      * Raw fixed-width field text exactly as stored, WITHOUT the trimming that
      * {@link #getValue} applies. Needed to reproduce Clipper index keys, where
      * character fields contribute their full padded width (including leading
-     * and trailing spaces). Returns null if there is no current record.
+     * and trailing spaces). Each byte becomes one character (ISO-8859-1), whatever the
+     * connection's charset, so no byte is lost. Returns null if there is no current record.
      */
     public String getRawString(String columnName) throws IOException {
         byte[] recordData = recordReader.getCurrentRecordData();
@@ -176,7 +182,8 @@ public class DbfReader implements Closeable {
                 if (offset + len > recordData.length) {
                     return null;
                 }
-                return new String(recordData, offset, len, charset);
+                return new String(recordData, offset, len,
+                    java.nio.charset.StandardCharsets.ISO_8859_1);
             }
             offset += len;
         }
@@ -246,14 +253,47 @@ public class DbfReader implements Closeable {
             if (!needed[i]) {
                 continue;
             }
-            DbfField field = fields.get(i);
-            if (field.getType() == 'M' && memoResolver != null && memoResolver.isAvailable()) {
-                int blockNumber = fieldDecoder.getMemoBlockNumber(recordData, field);
-                row[i] = memoValue(blockNumber);
-            } else if (isBinaryType(field.getType())) {
-                row[i] = binaryDeserializer.deserialize(extractFieldData(recordData, field), field);
-            } else {
-                row[i] = fieldDecoder.decode(recordData, field);
+            row[i] = decodeField(recordData, fields.get(i));
+        }
+        return row;
+    }
+
+    private Object decodeField(byte[] recordData, DbfField field) throws IOException, SQLException {
+        if (field.getType() == 'M' && memoResolver != null && memoResolver.isAvailable()) {
+            return memoValue(fieldDecoder.getMemoBlockNumber(recordData, field));
+        }
+        if (isBinaryType(field.getType())) {
+            return binaryDeserializer.deserialize(extractFieldData(recordData, field), field);
+        }
+        return fieldDecoder.decode(recordData, field);
+    }
+
+    /** A WHERE test on a decoded row. */
+    public interface RowTest {
+        boolean matches(Object[] row, int recno) throws SQLException;
+    }
+
+    /**
+     * The current record, or null if it fails {@code test}. Only the columns the test reads
+     * are decoded first; the others are decoded just for records that pass. A search that
+     * finds a few rows in a wide table then costs little more than reading the file.
+     *
+     * @param testColumns columns the test reads (null = unknown, decode everything first)
+     * @param needed      columns the caller wants (null = all)
+     */
+    public Object[] getCurrentRowIf(RowTest test, boolean[] testColumns, boolean[] needed)
+            throws IOException, SQLException {
+        Object[] row = getCurrentRowPruned(testColumns == null ? needed : testColumns);
+        if (row == null || !test.matches(row, getCurrentRecord() + 1)) {
+            return null;
+        }
+        if (testColumns != null) {
+            byte[] recordData = recordReader.getCurrentRecordBuffer();
+            java.util.List<DbfField> fields = header.getFields();
+            for (int i = 0; i < row.length; i++) {
+                if (!testColumns[i] && (needed == null || needed[i])) {
+                    row[i] = decodeField(recordData, fields.get(i));
+                }
             }
         }
         return row;

@@ -152,15 +152,17 @@ final class FunctionArgs {
         return left ? fill + s : s + fill;
     }
 
+    /** Without leading spaces (spaces only, not Tab or Enter). */
     static String stripLeading(String s) {
         int i = 0;
-        while (i < s.length() && Character.isWhitespace(s.charAt(i))) i++;
+        while (i < s.length() && s.charAt(i) == ' ') i++;
         return s.substring(i);
     }
 
+    /** Without trailing spaces (spaces only, not Tab or Enter). */
     static String stripTrailing(String s) {
         int i = s.length();
-        while (i > 0 && Character.isWhitespace(s.charAt(i - 1))) i--;
+        while (i > 0 && s.charAt(i - 1) == ' ') i--;
         return s.substring(0, i);
     }
 }

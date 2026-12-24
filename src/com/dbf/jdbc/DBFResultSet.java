@@ -71,6 +71,8 @@ public class DBFResultSet implements ResultSet {
 
     // Decode mask for the plain reader path (null = decode every column)
     private final boolean[] neededColumns;
+    // Columns the WHERE reads: decoded first, the rest only for matching rows
+    private final boolean[] whereColumns;
     
     // Row fetched ahead by isLast()
     private Object[] peekedRow = null;
@@ -108,6 +110,8 @@ public class DBFResultSet implements ResultSet {
         // selected + WHERE columns; null = SELECT * / unresolved -> decode all.
         this.neededColumns = ProjectedReaderStream
             .computeNeeded(reader.getHeader().getFields(), selectNode, projector);
+        this.whereColumns = filter == null ? null : ProjectedReaderStream
+            .columnsOf(reader.getHeader().getFields(), selectNode.getWhere().getCondition());
 
         // Note: ORDER BY never reaches this constructor - DBFStatement routes
         // it through ExternalMergeSortOperator so memory stays bounded.
@@ -122,6 +126,7 @@ public class DBFResultSet implements ResultSet {
         this.isStreamingFromOperator = true;
         this.filter = null;
         this.neededColumns = null; // upstream operators already pruned
+        this.whereColumns = null;
         
         // Build projector from stream columns, using real field definitions
         // when the stream can provide them
@@ -129,20 +134,6 @@ public class DBFResultSet implements ResultSet {
         this.currentRow = null;
         this.currentRowNumber = 0;
         this.hasMoreRows = true;
-    }
-    
-    // ==================== Materialization Methods ====================
-    
-    private Object[] readFullRowFromReader() throws IOException, SQLException {
-        if (neededColumns != null) {
-            return reader.getCurrentRowPruned(neededColumns);
-        }
-        List<DbfField> fields = reader.getHeader().getFields();
-        Object[] row = new Object[fields.size()];
-        for (int i = 0; i < fields.size(); i++) {
-            row[i] = reader.getValue(i);
-        }
-        return row;
     }
     
     // ==================== Core Navigation ====================
@@ -218,11 +209,11 @@ public class DBFResultSet implements ResultSet {
         while (reader.next()) {
             if (reader.isDeleted()) continue;
 
-            Object[] fullRow = readFullRowFromReader();
-            int recnoValue = reader.getCurrentRecord() + 1;
-
-            if (filter == null || filter.matches(fullRow, recnoValue)) {
-                return projector.projectRow(fullRow, recnoValue);
+            Object[] fullRow = filter == null
+                ? reader.getCurrentRowPruned(neededColumns)
+                : reader.getCurrentRowIf(filter::matches, whereColumns, neededColumns);
+            if (fullRow != null) {
+                return projector.projectRow(fullRow, reader.getCurrentRecord() + 1);
             }
         }
         return null;

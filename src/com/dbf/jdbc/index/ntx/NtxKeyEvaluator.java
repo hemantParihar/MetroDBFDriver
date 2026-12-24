@@ -80,6 +80,7 @@ public final class NtxKeyEvaluator {
 
     /** Evaluates one term to its string contribution (Clipper semantics). */
     private String evalString(String term, Function<String, Object> values, long recno) {
+        term = term.trim(); // spaces inside brackets: TRIM( LF_NO )
         if (term.isEmpty()) {
             return "";
         }
@@ -119,25 +120,25 @@ public final class NtxKeyEvaluator {
             case "UPPER":
             case "UCASE": {
                 String s = evalString(a.get(0), values, recno);
-                return s == null ? null : s.toUpperCase(java.util.Locale.ROOT);
+                return s == null ? null : upper(s);
             }
             case "LOWER":
             case "LCASE": {
                 String s = evalString(a.get(0), values, recno);
-                return s == null ? null : s.toLowerCase(java.util.Locale.ROOT);
+                return s == null ? null : lower(s);
             }
             case "LTRIM": {
                 String s = evalString(a.get(0), values, recno);
-                return s == null ? null : s.replaceAll("^ +", "");
+                return s == null ? null : trimLeft(s);
             }
             case "RTRIM":
             case "TRIM": {
                 String s = evalString(a.get(0), values, recno);
-                return s == null ? null : s.replaceAll(" +$", "");
+                return s == null ? null : trimRight(s);
             }
             case "ALLTRIM": {
                 String s = evalString(a.get(0), values, recno);
-                return s == null ? null : s.trim();
+                return s == null ? null : trimLeft(trimRight(s));
             }
             case "SUBS":
             case "SUBSTR": {
@@ -244,6 +245,40 @@ public final class NtxKeyEvaluator {
             return stars.toString();
         }
         return padLeft(body, width);
+    }
+
+    // Clipper's own string functions (checked against Clipper 5.2e and Harbour for all 256
+    // characters). Not Java's: those also change accented letters and trim other characters.
+
+    /** UPPER(): only a-z change; characters above 127 stay as they are. */
+    static String upper(String s) {
+        char[] c = s.toCharArray();
+        for (int i = 0; i < c.length; i++) {
+            if (c[i] >= 'a' && c[i] <= 'z') c[i] -= 32;
+        }
+        return new String(c);
+    }
+
+    private static String lower(String s) {
+        char[] c = s.toCharArray();
+        for (int i = 0; i < c.length; i++) {
+            if (c[i] >= 'A' && c[i] <= 'Z') c[i] += 32;
+        }
+        return new String(c);
+    }
+
+    /** LTRIM(): spaces, Tab, LF and CR. */
+    private static String trimLeft(String s) {
+        int i = 0;
+        while (i < s.length() && " \t\n\r".indexOf(s.charAt(i)) >= 0) i++;
+        return s.substring(i);
+    }
+
+    /** RTRIM(): spaces only. */
+    private static String trimRight(String s) {
+        int i = s.length();
+        while (i > 0 && s.charAt(i - 1) == ' ') i--;
+        return s.substring(0, i);
     }
 
     // ==================== tiny parser ====================

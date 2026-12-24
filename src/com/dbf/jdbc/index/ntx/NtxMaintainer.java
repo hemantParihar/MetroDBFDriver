@@ -541,6 +541,16 @@ public final class NtxMaintainer {
         return matched[0] * 2 >= checked[0] ? Fit.STALE : Fit.FOREIGN;
     }
 
+    /**
+     * True if the index's keys agree with the table (same sample test as before a write).
+     * False for another table's index with the same field names and for an outdated one.
+     */
+    static boolean isCurrent(NtxIndex idx, DbfReader reader) throws IOException {
+        NtxKeyEvaluator evaluator = new NtxKeyEvaluator(reader.getHeader().getFields());
+        return sampleFit(idx, reader, evaluator, idx.keyExpression(), new HashSet<>(), null,
+            recno -> null) == Fit.CURRENT;
+    }
+
     /** Key of {@code recno} computed from a fresh read of the table (no cached pages). */
     private static byte[] freshKey(File dbf, Charset charset, NtxKeyEvaluator evaluator,
             String keyExpr, long recno) {
@@ -613,7 +623,7 @@ public final class NtxMaintainer {
         }
     }
 
-    private static File resolveDbf(String folder, String table) {
+    static File resolveDbf(String folder, String table) {
         File dbf = new File(folder, table + ".DBF");
         if (dbf.exists()) {
             return dbf;
