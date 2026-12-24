@@ -1,63 +1,53 @@
 ---
-title: DBF-JDBC-Driver
-description: Pure-Java JDBC driver for dBASE / FoxPro / Clipper xBase (.dbf) files
+title: Read and write DBF files in Java with SQL
+description: MetroDBFDriver is a free, pure-Java JDBC driver to read and write DBF files (dBASE, FoxPro, Clipper) with SQL. No ODBC, no native code, Java 8 or later.
 ---
 
-# DBF-JDBC-Driver
+# Read and write DBF files in Java with SQL
 
-**Query and modify dBASE / FoxPro / Clipper `.dbf` files with standard SQL — pure Java, no server, no native libraries.**
+MetroDBFDriver is a free, pure-Java JDBC driver for `.dbf` files made by dBASE, FoxPro and Clipper programs. It needs no ODBC, no native code and no server.
+
+[Download the jar](https://github.com/hemantParihar/MetroDBFDriver/releases/latest) · [Reference](reference.html) · [Replace the JDBC-ODBC bridge](replace-jdbc-odbc-bridge.html) · [Source on GitHub](https://github.com/hemantParihar/MetroDBFDriver)
+
+## How to read a DBF file in Java
+
+Put the jar on the classpath and connect to the **folder** that holds the files. Each `.dbf` is a table, named after the file.
 
 ```java
-Class.forName("com.dbf.jdbc.DBFDriver");
-try (Connection c = DriverManager.getConnection("jdbc:dbf:C:/data;indexRead=on");
-     Statement st = c.createStatement();
-     ResultSet rs = st.executeQuery(
-         "SELECT TOP 25 C_HEAD, CUST_DESC FROM MASTER " +
-         "WHERE L_FLAG = 'X' AND UCASE(CUST_DESC) LIKE 'CA%' " +
-         "ORDER BY UCASE(CUST_DESC)")) {
-    while (rs.next())
-        System.out.println(rs.getInt("C_HEAD") + "  " + rs.getString("CUST_DESC"));
+import java.sql.*;
+
+public class ReadDbf {
+    public static void main(String[] args) throws Exception {
+        try (Connection c = DriverManager.getConnection("jdbc:dbf:C:/data");
+             Statement s = c.createStatement()) {
+            s.executeUpdate("CREATE TABLE PARTY (ID NUMERIC(6), NAME CHAR(30), BAL NUMERIC(12,2))");
+            s.executeUpdate("INSERT INTO PARTY (ID, NAME, BAL) VALUES (1, 'Asha Traders', 1250.50)");
+            try (ResultSet r = s.executeQuery("SELECT ID, TRIM(NAME) AS NAME, BAL FROM PARTY WHERE BAL > 100")) {
+                while (r.next()) {
+                    System.out.println(r.getInt("ID") + " " + r.getString("NAME") + " " + r.getDouble("BAL"));
+                }
+            }
+        }
+    }
 }
 ```
 
-> Full documentation lives in the project [README](https://github.com/USER/DBF-JDBC-Driver#readme).
-> Replace `USER` with your GitHub username after you push.
+## Questions
 
----
+**Which DBF formats can it open?**
+It reads dBASE III, IV and 5, FoxPro, Visual FoxPro and Clipper tables, with `.DBT` and `.FPT` memo files. New tables are written as dBASE III+.
 
-## Highlights
+**The text looks wrong. What do I do?**
+Old programs did not use UTF-8. Add the code page to the URL, for example `;charset=Cp437` for DOS programs or `;charset=Cp1252` for Windows ones.
 
-- **Standard SQL** over `.dbf` tables: `SELECT`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `TOP n`/`LIMIT n`, `INNER`/`LEFT JOIN`.
-- **Aggregates** (`COUNT/SUM/AVG/MIN/MAX`) over columns and expressions, even across joins.
-- **Big function library** (string / numeric / date / conditional) plus `CAST`, `EXTRACT`, `CASE WHEN`.
-- **DML & DDL**: `INSERT`/`UPDATE`/`DELETE`, batched prepared inserts, `CREATE`/`DROP`/`ALTER TABLE`.
-- **Clipper `.NTX` indexes**: automatic fast seeks (read) and optional maintenance (write).
-- **Transactions** with real `commit()` / `rollback()` (undo log).
-- **Multi-process safe writes** via OS-level file locking.
-- **Memory-safe**: spill-to-disk sort and hash join for data larger than the heap.
-- **Memo fields**: `.DBT` (dBASE) and `.FPT` (FoxPro).
+**Can a Clipper or Harbour program use the same files at the same time?**
+The driver takes the same locks those programs do. See [transactions and concurrency](reference.html#transactions--concurrency).
 
-## Supported formats
+**Does it use Clipper NTX indexes?**
+Yes. `indexRead=on` uses them for searches and `indexWrite=on` keeps them up to date. `.CDX`, `.MDX` and `.NDX` indexes are not supported.
 
-| Format | Read | Write |
-|---|:---:|:---:|
-| dBASE III / III+ | ✅ | ✅ |
-| dBASE IV / 5 | ✅ | written as III+ |
-| FoxPro 2.x / Visual FoxPro | ✅ | — |
-| Clipper 5 | ✅ | — |
-| Clipper `.NTX` index | ✅ | ✅ (opt-in) |
+**Can it replace `sun.jdbc.odbc.JdbcOdbcDriver`?**
+For `.dbf` files, yes. See [how to replace the JDBC-ODBC bridge](replace-jdbc-odbc-bridge.html).
 
-## Connection URL
-
-```
-jdbc:dbf:<folder>[;charset=Cp1252][;indexRead=on][;indexWrite=on]
-```
-
-| Option | Default | Meaning |
-|---|---|---|
-| `charset` | `UTF-8` | text field encoding |
-| `indexRead` | `off` | seek `.NTX` indexes for matching queries |
-| `indexWrite` | `off` | keep `.NTX` indexes updated on writes |
-| `index` | — | `on` = enable reads, `off` = disable all |
-
-See the [README](https://github.com/USER/DBF-JDBC-Driver#readme) for the full SQL grammar, function list, data types, transactions, indexing details and limitations.
+**What does it cost?**
+Nothing. It is open source under the Apache License 2.0.

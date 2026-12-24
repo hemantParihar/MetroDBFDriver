@@ -1,19 +1,16 @@
-# GitHub Pages (Jekyll) configuration.
-# Enable Pages in repo Settings -> Pages -> Source: "Deploy from a branch",
-# Branch: main, Folder: /docs.
-title: "MetroDBFDriver — DBF / dBASE / FoxPro / Clipper JDBC Driver for Java"
+# GitHub Pages (Jekyll): published from branch main, folder /docs.
+title: MetroDBFDriver
 description: >-
-  Pure-Java JDBC driver to read and write DBF (dBASE / FoxPro / Clipper xBase)
-  files with SQL: joins, aggregates, functions, transactions, multi-user LAN
-  locking and Clipper .NTX indexes. A fast, modern replacement for the
-  JDBC-ODBC bridge and the Microsoft dBASE ODBC driver — no ODBC, any JDK.
-# Search keywords surfaced in the generated page metadata.
-keywords: >-
-  DBF JDBC driver, dBASE JDBC driver, FoxPro JDBC, Clipper JDBC, xBase Java,
-  read dbf file java, write dbf java, jdbc:dbf, NTX index java,
-  JDBC-ODBC bridge alternative, sun.jdbc.odbc.JdbcOdbcDriver replacement,
-  Microsoft dBase ODBC driver replacement, multi-user dbase lan
+  Pure-Java JDBC driver to read and write DBF files (dBASE, FoxPro, Clipper) with SQL.
+url: https://hemantparihar.github.io
+baseurl: /MetroDBFDriver
 remote_theme: pages-themes/cayman@v0.2.0
 plugins:
   - jekyll-remote-theme
-show_downloads: true
+  - jekyll-seo-tag
+  - jekyll-sitemap
+defaults:
+  - scope:
+      path: ""
+    values:
+      image: /social-preview.png
