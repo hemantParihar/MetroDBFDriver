@@ -6,6 +6,7 @@ import java.util.Properties;
 import java.util.logging.Logger;
 
 import com.dbf.jdbc.lock.LockScheme;
+import com.dbf.jdbc.tx.JournalMode;
 
 /**
  * JDBC Driver for DBF (dBase/FoxPro) files
@@ -113,6 +114,13 @@ public class DBFDriver implements Driver {
             throw new SQLException(e.getMessage(), "HY024", e);
         }
 
+        // Crash protection of manual transactions
+        try {
+            conn.setJournalMode(JournalMode.parse(merged.getProperty("journal")));
+        } catch (IllegalArgumentException e) {
+            throw new SQLException(e.getMessage(), "HY024", e);
+        }
+
         // How long a write waits for a record/table locked by another program
         // (e.g. a METRO user editing that record) before failing with HYT00.
         String timeout = merged.getProperty("lockTimeout");
@@ -129,11 +137,12 @@ public class DBFDriver implements Driver {
             conn.addWarning(new SQLWarning("Unknown connection option ignored: " + name
                 + " (known: " + String.join(", ", OPTIONS) + ")", "01S00"));
         }
+        conn.recover();
         return conn;
     }
 
     private static final java.util.List<String> OPTIONS = java.util.Arrays.asList("charset", "matchJet",
-        "lockScheme", "lock", "lockTimeout", "index", "indexRead", "indexWrite", "user", "password");
+        "lockScheme", "lock", "lockTimeout", "index", "indexRead", "indexWrite", "journal", "user", "password");
 
     private static boolean parseBool(Properties options, String name, boolean defaultValue) throws SQLException {
         String value = options.getProperty(name);
@@ -190,9 +199,9 @@ public class DBFDriver implements Driver {
     }
     
     /** Driver version -- single source of truth (also used by DatabaseMetaData). See CHANGELOG.md. */
-    public static final String VERSION = "1.5.0";
+    public static final String VERSION = "1.6.0";
     public static final int MAJOR_VERSION = 1;
-    public static final int MINOR_VERSION = 5;
+    public static final int MINOR_VERSION = 6;
 
     @Override
     public int getMajorVersion() {

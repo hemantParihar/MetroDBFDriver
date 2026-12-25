@@ -14,6 +14,8 @@ Issues are public. **Remove customer names, phone numbers and other private data
 
 ## Change the code
 
+Read the [developer guide](docs/developer-guide.md) first. It explains how the code is organised, how to add things, and what needs improving.
+
 1. Fork the repository and make a branch from `main`.
 2. Keep the code compatible with Java 8 and free of dependencies.
 3. Compile it:

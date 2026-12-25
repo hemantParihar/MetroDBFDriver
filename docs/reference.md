@@ -40,6 +40,7 @@ Options can also be passed via a `java.util.Properties` argument.
 | `charset` | `UTF-8` | Character set used to decode/encode text fields (e.g. `Cp437`, `Cp850`, `Cp1252`, `ISO-8859-1`). An unknown name is rejected at connect time. |
 | `lockScheme` | `clipper` | How writes lock: `clipper` (DBFNTX byte-range locks, coordinates with Clipper/Harbour apps), `clipper2` (ntxlock2 large-file offsets) or `sidecar` (private `.lck` file, driver-only). |
 | `lockTimeout` | `10000` | Milliseconds a write waits for a record/table locked by another program before failing with `SQLTimeoutException` (SQLState `HYT00`). `-1` = wait forever, `0` = don't wait. |
+| `journal` | `on` | Crash protection of manual transactions. `on` = an interrupted transaction is undone, also after a power cut. `fast` = after a killed program, but not after a power cut; quicker when a transaction has very many small statements. `off` = no protection. |
 | `matchJet` | `false` | `true` = text behaves as in the Microsoft dBase ODBC (Jet) driver: CHAR values without trailing spaces, comparisons ignore trailing spaces, `NOT IN` skips blank rows. `false` = values exactly as stored. |
 | `indexRead` | `off` | When `on`, eligible queries seek a matching `.NTX` index instead of scanning. |
 | `indexWrite` | `off` | When `on`, `INSERT`/`UPDATE`/`DELETE` keep matching `.NTX` indexes up to date. |
@@ -188,13 +189,17 @@ conn.setAutoCommit(false);
 try (Statement st = conn.createStatement()) {
     st.executeUpdate("UPDATE accounts SET bal = bal - 100 WHERE id = 1");
     st.executeUpdate("UPDATE accounts SET bal = bal + 100 WHERE id = 2");
-    conn.commit();      // persist; rebuilds any maintained indexes
+    conn.commit();      // persist; updates any maintained indexes
 } catch (SQLException e) {
     conn.rollback();    // undo every change
 }
 ```
 
 - **Rollback** uses an undo log (no whole-file copy): it restores overwritten records and removes appended rows.
+- **Crash protection**: if the program is killed or the power fails before `commit()`, the changes are undone the next time a program connects to the folder with this driver, or starts a transaction there.
+  - During a transaction the folder contains a file `dbfjdbc-….journal` that holds the undo data. Do not delete it: without it the changes cannot be undone.
+  - Records that another program has changed since the crash are left as they are. `Connection.getWarnings()` says what was undone and what was not.
+  - If another program is using a table, the undo waits up to 2 seconds and is tried again later. Until then the unfinished changes are visible.
 - **Record-level locking, the Clipper way** (default `lockScheme=clipper`, same offsets as Harbour's `hb_dbfRawLock`):
 
   | Statement | Lock taken on the `.dbf` | Who it waits for |
@@ -242,6 +247,7 @@ The locking is tested with several programs on one PC. Test it on your own netwo
 - Isolation is **read-uncommitted**; no savepoints.
 - `CREATE`/`DROP`/`ALTER` wait for other programs' locks but are not transactional (no rollback).
 - Result sets are forward-only and read-only.
+- Crash protection covers manual transactions. A single auto-commit statement that changes many records can be left half done if the program is killed while it runs.
 - Only `commit()` of a manual transaction forces data to disk (fsync); auto-commit writes rely on the operating system's cache.
 - Not implemented: window/OLAP functions, CTEs (`WITH`), `MERGE`, `POSITION(sub IN str)` infix form, `SUBSTRING(x FROM a FOR b)`, `OVERLAY`, `TRIM(LEADING/TRAILING ... FROM ...)`.
 

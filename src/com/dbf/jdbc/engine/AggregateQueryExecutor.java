@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import com.dbf.jdbc.engine.expr.ExpressionTypes;
 import com.dbf.jdbc.engine.expr.RowExpressionEvaluator;
 import com.dbf.jdbc.engine.operator.MaterializedRowStream;
 import com.dbf.jdbc.engine.operator.RowStream;
@@ -290,99 +291,20 @@ public final class AggregateQueryExecutor {
             RowExpressionEvaluator evaluator, List<DbfField> fields) {
         if (spec.isAggregate) {
             switch (spec.function.toUpperCase(java.util.Locale.ROOT)) {
-                case "COUNT": return makeField(spec.label, 'N', 18, 0);
-                case "SUM":   return makeField(spec.label, 'N', 18, 2);
-                case "AVG":   return makeField(spec.label, 'N', 18, 6);
+                case "COUNT": return ExpressionTypes.field(spec.label, 'N', 18, 0);
+                case "SUM":   return ExpressionTypes.field(spec.label, 'N', 18, 2);
+                case "AVG":   return ExpressionTypes.field(spec.label, 'N', 18, 6);
                 case "MIN":
                 case "MAX":
                 case "FIRST":
-                case "LAST":  return fieldForExpr(spec.argExpr, spec.label, evaluator, fields);
-                default:      return makeField(spec.label, 'C', 254, 0);
+                case "LAST":  return ExpressionTypes.field(spec.argExpr, spec.label, evaluator, fields);
+                default:      return ExpressionTypes.field(spec.label, 'C', 254, 0);
             }
         }
         if (spec.composite) {
-            return fieldForExpr(spec.compositeExpr, spec.label, evaluator, fields);
+            return ExpressionTypes.field(spec.compositeExpr, spec.label, evaluator, fields);
         }
-        return fieldForExpr(spec.scalarExpr, spec.label, evaluator, fields);
-    }
-
-    /** Field for an expression: a column keeps its source type; else inferred. */
-    private static DbfField fieldForExpr(ExpressionNode expr, String label,
-            RowExpressionEvaluator evaluator, List<DbfField> fields) {
-        if (expr != null && expr.isColumn() && !expr.isRecno()) {
-            int idx = evaluator.columnIndex(expr.getTableName(), expr.getColumnName());
-            if (idx >= 0 && idx < fields.size()) {
-                DbfField src = fields.get(idx);
-                return makeField(label, src.getType(), src.getLength(), src.getDecimalCount());
-            }
-        }
-        char type = inferType(expr, evaluator, fields);
-        switch (type) {
-            case 'N': return makeField(label, 'N', 18, 4);
-            case 'D': return makeField(label, 'D', 8, 0);
-            case 'L': return makeField(label, 'L', 1, 0);
-            default:  return makeField(label, 'C', 254, 0);
-        }
-    }
-
-    private static char inferType(ExpressionNode expr,
-            RowExpressionEvaluator evaluator, List<DbfField> fields) {
-        if (expr == null) return 'C';
-        if (expr.isRecno()) return 'N';
-        if (expr.isAggregate()) {
-            switch (expr.getAggregateFunction()) {
-                case "COUNT": case "SUM": case "AVG": return 'N';
-                case "MIN": case "MAX": case "FIRST": case "LAST":
-                    return inferType(expr.getAggregateArg(), evaluator, fields);
-                default: return 'C';
-            }
-        }
-        if (expr.isFunction()) {
-            switch (expr.getFunctionName()) {
-                case "LEN": case "LENGTH": case "VAL": case "ABS": case "ROUND":
-                case "INT": case "MOD": case "YEAR": case "MONTH": case "DAY":
-                    return 'N';
-                case "ISBLANK":
-                    return 'L';
-                case "ISNULL":
-                    return (expr.getArguments() != null && expr.getArguments().size() == 1)
-                        ? 'L' : 'C';
-                case "IIF":
-                    // type of the "true" branch is representative
-                    return expr.getArguments() != null && expr.getArguments().size() >= 2
-                        ? inferType(expr.getArguments().get(1), evaluator, fields) : 'C';
-                default:
-                    return 'C';
-            }
-        }
-        if (expr.isLiteral()) {
-            return expr.getType() == TokenType.NUMBER ? 'N' : 'C';
-        }
-        if (expr.isColumn()) {
-            int idx = evaluator.columnIndex(expr.getTableName(), expr.getColumnName());
-            return (idx >= 0 && idx < fields.size()) ? fields.get(idx).getType() : 'C';
-        }
-        switch (expr.getType()) {
-            case EQ: case NE: case LT: case GT: case LE: case GE:
-            case AND: case OR: case NOT: case LIKE:
-                return 'L';
-            case PLUS:
-                return inferType(expr.getLeft(), evaluator, fields) == 'N'
-                    && inferType(expr.getRight(), evaluator, fields) == 'N' ? 'N' : 'C';
-            case MINUS: case MULTIPLY: case STAR: case DIVIDE:
-                return 'N';
-            default:
-                return 'C';
-        }
-    }
-
-    private static DbfField makeField(String name, char type, int length, int decimals) {
-        DbfField f = new DbfField();
-        f.setName(name);
-        f.setType(type);
-        f.setLength(length);
-        f.setDecimalCount(decimals);
-        return f;
+        return ExpressionTypes.field(spec.scalarExpr, spec.label, evaluator, fields);
     }
 
     private static ItemSpec buildSpec(ASTNode item, int position) throws SQLException {

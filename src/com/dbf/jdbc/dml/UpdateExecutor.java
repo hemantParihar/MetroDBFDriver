@@ -224,6 +224,7 @@ public class UpdateExecutor extends DmlSupport {
                                 writer.checkValue(setIdx[i], setEval.evaluate(setExprs[i], row));
                             }
                         }
+                        RecordChanges changes = new RecordChanges(tableName, writer);
                         for (int recno : candidates) {
                             // Phase 3: re-read under the lock (it may have changed
                             // since phase 1) and re-check the WHERE.
@@ -245,11 +246,11 @@ public class UpdateExecutor extends DmlSupport {
                             byte[] updated = writer.encodeFields(original, setIdx, newVals);
                             affected++;
                             if (!java.util.Arrays.equals(updated, original)) {
-                                connection.captureOriginal(tableName, recno, original);
-                                writer.writeRecord(recno, updated);
+                                changes.add(recno, original, updated);
                                 changedRecnos.add((long) recno);
                             }
                         }
+                        changes.write();
                         reportLossyValues(writer);
                     }
                     maintainIndexesAfterUpdate(tableName, changedRecnos);

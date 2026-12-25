@@ -5,6 +5,7 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 
+import com.dbf.jdbc.engine.expr.ExpressionTypes;
 import com.dbf.jdbc.engine.expr.RowExpressionEvaluator;
 import com.dbf.jdbc.sql.ast.ColumnNode;
 import com.dbf.jdbc.sql.ast.ExpressionNode;
@@ -92,7 +93,7 @@ public class ExpressionProjectionOperator implements RowStream, FieldAwareStream
                 emitters.add(new Emitter(-1, item.getExpression()));
                 String name = item.getAlias() != null ? item.getAlias() : "EXPR" + names.size();
                 names.add(name);
-                outFields.add(inferField(item.getExpression(), name, inputFields));
+                outFields.add(ExpressionTypes.field(item.getExpression(), name, evaluator, inputFields));
             } else {
                 // Plain column passthrough, resolved by (optionally qualified) name
                 int idx = evaluator.columnIndex(item.getTableName(), item.getColumnName());
@@ -135,7 +136,8 @@ public class ExpressionProjectionOperator implements RowStream, FieldAwareStream
         for (int k = 0; k < appendExprs.size(); k++) {
             emitters.add(new Emitter(-1, appendExprs.get(k)));
             names.add(appendNames.get(k));
-            outFields.add(inferField(appendExprs.get(k), appendNames.get(k), inputFields));
+            outFields.add(ExpressionTypes.field(appendExprs.get(k), appendNames.get(k),
+                evaluator, inputFields));
         }
 
         this.outNames = names.toArray(new String[0]);
@@ -201,7 +203,7 @@ public class ExpressionProjectionOperator implements RowStream, FieldAwareStream
         }
     }
 
-    // ==================== Type inference ====================
+    // ==================== Output columns ====================
 
     private static String stripQualifier(String name) {
         int dot = name.lastIndexOf('.');
@@ -217,70 +219,9 @@ public class ExpressionProjectionOperator implements RowStream, FieldAwareStream
     private DbfField fieldFor(List<DbfField> inputFields, int idx, String name) {
         if (inputFields != null && idx >= 0 && idx < inputFields.size()) {
             DbfField src = inputFields.get(idx);
-            return makeField(name, src.getType(), src.getLength(), src.getDecimalCount());
+            return ExpressionTypes.field(name, src.getType(), src.getLength(), src.getDecimalCount());
         }
-        return makeField(name, 'C', 254, 0);
-    }
-
-    /** Static type inference for a computed expression. */
-    private DbfField inferField(ExpressionNode expr, String name, List<DbfField> inputFields) {
-        char type = inferType(expr, inputFields);
-        switch (type) {
-            case 'N': return makeField(name, 'N', 18, 4);
-            case 'L': return makeField(name, 'L', 1, 0);
-            case 'D': return makeField(name, 'D', 8, 0);
-            default:  return makeField(name, 'C', 254, 0);
-        }
-    }
-
-    private char inferType(ExpressionNode expr, List<DbfField> inputFields) {
-        if (expr == null) return 'C';
-        if (expr.isFunction()) {
-            switch (expr.getFunctionName()) {
-                case "LEN": case "LENGTH": case "VAL": case "ABS":
-                case "ROUND": case "INT": case "MOD":
-                    return 'N';
-                case "ISBLANK":
-                    return 'L';
-                case "ISNULL":
-                    return (expr.getArguments() != null && expr.getArguments().size() == 1)
-                        ? 'L' : 'C';
-                default:
-                    return 'C';
-            }
-        }
-        if (expr.isLiteral()) {
-            return expr.getType() == TokenType.NUMBER ? 'N' : 'C';
-        }
-        if (expr.isColumn()) {
-            int idx = evaluator.columnIndex(expr.getTableName(), expr.getColumnName());
-            if (inputFields != null && idx >= 0 && idx < inputFields.size()) {
-                return inputFields.get(idx).getType();
-            }
-            return 'C';
-        }
-        switch (expr.getType()) {
-            case EQ: case NE: case LT: case GT: case LE: case GE:
-            case AND: case OR: case NOT: case LIKE:
-                return 'L';
-            case PLUS:
-                // numeric + only when both sides look numeric; else string concat
-                return (inferType(expr.getLeft(), inputFields) == 'N'
-                    && inferType(expr.getRight(), inputFields) == 'N') ? 'N' : 'C';
-            case MINUS: case MULTIPLY: case STAR: case DIVIDE:
-                return 'N';
-            default:
-                return 'C';
-        }
-    }
-
-    private static DbfField makeField(String name, char type, int length, int decimals) {
-        DbfField f = new DbfField();
-        f.setName(name);
-        f.setType(type);
-        f.setLength(length);
-        f.setDecimalCount(decimals);
-        return f;
+        return ExpressionTypes.field(name, 'C', 254, 0);
     }
 
     private static int sqlType(char dbfType) {

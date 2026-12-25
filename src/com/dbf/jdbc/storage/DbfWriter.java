@@ -222,11 +222,20 @@ public class DbfWriter implements Closeable {
      * Inserts many records. The records are serialized into a bounded in-memory
      * buffer and written to disk in large chunks -- ONE positioned write per
      * ~1 MB, then a single {@code setLength} and a single header rewrite -- so a
-     * batch of N rows costs O(N/chunk) syscalls instead of the per-row
-     * seek+write+setLength that {@link #doInsert} would do N times. Returns the
+     * batch of N rows costs O(N/chunk) syscalls instead of N. Returns the
      * 1-based record number of each inserted row.
      */
     public int[] insertRecords(List<Object[]> rows) throws IOException {
+        return insertRecords(rows, null);
+    }
+
+    /** Called with new records just before they are written to the table. */
+    public interface AppendListener {
+        void beforeAppend(int firstRecno, byte[] records, int count) throws IOException;
+    }
+
+    /** As {@link #insertRecords(List)}; {@code listener} may be null. */
+    public int[] insertRecords(List<Object[]> rows, AppendListener listener) throws IOException {
         fileLock.writeLock().lock();
         try {
             int n = rows.size();
@@ -234,19 +243,9 @@ public class DbfWriter implements Closeable {
             if (n == 0) {
                 return recordNumbers;
             }
-            // Escape hatch: -Ddbf.insert.bulk=off restores the per-row path.
-            if ("off".equalsIgnoreCase(System.getProperty("dbf.insert.bulk"))) {
-                for (int i = 0; i < n; i++) {
-                    recordNumbers[i] = doInsert(rows.get(i));
-                }
-                writeCountAndDate(recordNumbers[n - 1]);
-                return recordNumbers;
-            }
-
             int recordSize = header.getRecordSize();
             int startCount = getRecordCount();
             long offset = header.getHeaderSize() + (long) startCount * recordSize;
-            file.seek(offset);
 
             int rowsPerChunk = Math.max(1, INSERT_CHUNK_BYTES / recordSize);
             byte[] buffer = new byte[Math.min(n, rowsPerChunk) * recordSize];
@@ -256,13 +255,15 @@ public class DbfWriter implements Closeable {
                 rec[0] = DbfFormat.RECORD_ACTIVE;
                 System.arraycopy(rec, 0, buffer, inBuf * recordSize, recordSize);
                 recordNumbers[i] = startCount + i + 1;
-                if (++inBuf == rowsPerChunk) {
-                    file.write(buffer, 0, inBuf * recordSize); // one bulk write per chunk
+                if (++inBuf == rowsPerChunk || i == n - 1) { // one bulk write per chunk
+                    int first = i + 1 - inBuf; // index in rows
+                    if (listener != null) {
+                        listener.beforeAppend(startCount + first + 1, buffer, inBuf);
+                    }
+                    file.seek(offset + (long) first * recordSize);
+                    file.write(buffer, 0, inBuf * recordSize);
                     inBuf = 0;
                 }
-            }
-            if (inBuf > 0) {
-                file.write(buffer, 0, inBuf * recordSize);
             }
             file.writeByte(EOF_MARKER);
             file.setLength(offset + (long) n * recordSize + 1); // one setLength for the whole batch
@@ -276,22 +277,6 @@ public class DbfWriter implements Closeable {
         }
     }
 
-    private int doInsert(Object[] values) throws IOException {
-        byte[] recordData = createRecordData(values);
-        recordData[0] = DbfFormat.RECORD_ACTIVE;
-
-        // Write over the EOF marker, not after it
-        int count = getRecordCount();
-        int newRecordNumber = count + 1;
-        long offset = header.getHeaderSize() + (long) count * header.getRecordSize();
-        file.seek(offset);
-        file.write(recordData);
-        file.writeByte(EOF_MARKER);
-        file.setLength(offset + header.getRecordSize() + 1);
-
-        return newRecordNumber;
-    }
-    
     public boolean deleteRecord(int recordNumber) throws IOException {
         fileLock.writeLock().lock();
         try {

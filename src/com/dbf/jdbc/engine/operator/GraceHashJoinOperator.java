@@ -16,6 +16,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import com.dbf.jdbc.sql.ast.JoinType;
+
 /**
  * Grace (partitioned) hash join with bounded memory.
  *
@@ -41,7 +43,7 @@ public class GraceHashJoinOperator implements RowStream {
 
     private final RowStream left;
     private final RowStream right;
-    private final HashJoinOperator.JoinType type;
+    private final JoinType type;
     private final int partitionCount;
 
     private final String[] outputColumns;
@@ -83,7 +85,7 @@ public class GraceHashJoinOperator implements RowStream {
 
     public GraceHashJoinOperator(RowStream left, RowStream right,
                                  String leftKey, String rightKey,
-                                 HashJoinOperator.JoinType type) {
+                                 JoinType type) {
         this(left, right, new String[] { leftKey }, new String[] { rightKey },
             type, DEFAULT_PARTITIONS);
     }
@@ -91,13 +93,13 @@ public class GraceHashJoinOperator implements RowStream {
     /** Composite equi-join: leftKeys[i] (a left column) matches rightKeys[i] (a right column). */
     public GraceHashJoinOperator(RowStream left, RowStream right,
                                  String[] leftKeys, String[] rightKeys,
-                                 HashJoinOperator.JoinType type) {
+                                 JoinType type) {
         this(left, right, leftKeys, rightKeys, type, DEFAULT_PARTITIONS);
     }
 
     public GraceHashJoinOperator(RowStream left, RowStream right,
                                  String[] leftKeys, String[] rightKeys,
-                                 HashJoinOperator.JoinType type, int partitionCount) {
+                                 JoinType type, int partitionCount) {
         this.left = left;
         this.right = right;
         this.type = type;
@@ -182,8 +184,8 @@ public class GraceHashJoinOperator implements RowStream {
                     probeIn.close();
                     probeIn = null;
                     // Emit unmatched build rows for LEFT/FULL
-                    if (type == HashJoinOperator.JoinType.LEFT
-                        || type == HashJoinOperator.JoinType.FULL) {
+                    if (type == JoinType.LEFT
+                        || type == JoinType.FULL) {
                         for (Slot slot : buildSlots) {
                             if (!slot.matched) {
                                 pending.add(combine(slot.row, null));
@@ -202,8 +204,8 @@ public class GraceHashJoinOperator implements RowStream {
                         slot.matched = true;
                         pending.add(combine(slot.row, rightRow));
                     }
-                } else if (type == HashJoinOperator.JoinType.RIGHT
-                    || type == HashJoinOperator.JoinType.FULL) {
+                } else if (type == JoinType.RIGHT
+                    || type == JoinType.FULL) {
                     pending.add(combine(null, rightRow));
                 }
                 continue;
@@ -226,7 +228,7 @@ public class GraceHashJoinOperator implements RowStream {
         if ("off".equalsIgnoreCase(System.getProperty("dbf.join.inMemory"))) {
             return false;
         }
-        if (type != HashJoinOperator.JoinType.INNER && type != HashJoinOperator.JoinType.LEFT) {
+        if (type != JoinType.INNER && type != JoinType.LEFT) {
             return false; // RIGHT/FULL need build-side match tracking -> use Grace
         }
         long est = right.estimateRowCount();
@@ -265,7 +267,7 @@ public class GraceHashJoinOperator implements RowStream {
                 for (Object[] r : matches) {
                     pending.add(combine(leftRow, r));
                 }
-            } else if (type == HashJoinOperator.JoinType.LEFT) {
+            } else if (type == JoinType.LEFT) {
                 pending.add(combine(leftRow, null));
             }
             // INNER with no match: drop the left row and continue.

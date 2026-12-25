@@ -26,6 +26,9 @@ import com.dbf.jdbc.lock.WriteLock;
  * rebuilds the touched tables' indexes from the final data, and after a
  * rollback the indexes still match the restored (original) data, so no
  * index-specific undo is needed.
+ *
+ * <p>The same information goes to a {@link Journal} file before each change, so that
+ * {@link Recovery} can undo the transaction if the program dies.
  */
 public final class Transaction {
 
@@ -34,20 +37,19 @@ public final class Transaction {
     private final boolean maintainIndexes;
     private final LockScheme lockScheme;
     private final long lockTimeoutMs;
+    private final JournalMode journalMode;
     private final Map<String, TableTxn> tables = new LinkedHashMap<>();
-
-    public Transaction(String folder, Charset charset, boolean maintainIndexes, LockScheme lockScheme) {
-        this(folder, charset, maintainIndexes, lockScheme, -1);
-    }
+    private Journal journal; // created by the first change
 
     /** @param lockTimeoutMs max wait for each table lock (negative = forever) */
     public Transaction(String folder, Charset charset, boolean maintainIndexes,
-            LockScheme lockScheme, long lockTimeoutMs) {
+            LockScheme lockScheme, long lockTimeoutMs, JournalMode journalMode) {
         this.folder = folder;
         this.charset = charset;
         this.maintainIndexes = maintainIndexes;
         this.lockScheme = lockScheme;
         this.lockTimeoutMs = lockTimeoutMs;
+        this.journalMode = journalMode;
     }
 
     /**
@@ -76,97 +78,171 @@ public final class Transaction {
         return tables.containsKey(tableName.toUpperCase(java.util.Locale.ROOT));
     }
 
-    /** Saves a record's original bytes before an UPDATE/DELETE overwrites it. */
-    public void captureOriginal(String tableName, int recno, byte[] originalBytes) {
+    /**
+     * Announces that record {@code recno} will change from {@code before} to {@code after}. The
+     * record may be written only after {@link #flushJournal()}.
+     */
+    public void recordChange(String tableName, int recno, byte[] before, byte[] after) throws IOException {
         TableTxn t = tables.get(tableName.toUpperCase(java.util.Locale.ROOT));
         if (t == null) {
             return;
         }
-        // Only records that existed at baseline need byte-restoration; appended
-        // rows are removed by truncation. First capture wins (original state).
-        if (recno <= t.originalCount && !t.oldRecords.containsKey(recno)) {
-            t.oldRecords.put(recno, originalBytes.clone());
+        // Appended rows are removed by truncation; for the others the first capture is the original
+        boolean appended = recno > t.originalCount;
+        if (!appended && !t.oldRecords.containsKey(recno)) {
+            t.oldRecords.put(recno, before.clone());
+        }
+        if (openJournal(t)) {
+            if (appended) {
+                journal.append(t.name, recno, after, 1, t.recordSize);
+            } else {
+                journal.change(t.name, recno, before, after);
+            }
         }
     }
 
+    /** Announces {@code count} new records; same rule as for {@link #recordChange}. */
+    public void recordAppend(String tableName, int firstRecno, byte[] records, int count) throws IOException {
+        TableTxn t = tables.get(tableName.toUpperCase(java.util.Locale.ROOT));
+        if (t != null && openJournal(t)) {
+            journal.append(t.name, firstRecno, records, count, t.recordSize);
+        }
+    }
+
+    /** Puts the announced changes into the journal file; from then on they may be made. */
+    public void flushJournal() throws IOException {
+        if (journal != null) {
+            journal.flush();
+        }
+    }
+
+    private boolean openJournal(TableTxn t) throws IOException {
+        if (journalMode == JournalMode.OFF) {
+            return false;
+        }
+        if (journal == null) {
+            journal = Journal.create(folder, journalMode == JournalMode.ON, maintainIndexes);
+        }
+        if (!journal.hasTable(t.name)) {
+            journal.table(t.name, t.originalCount, t.headerSize, t.recordSize);
+        }
+        return true;
+    }
+
     /**
-     * Finalizes: brings the touched tables' indexes up to date (incrementally,
-     * under each index's lock -- keys for the rows this transaction appended and
-     * re-keyed rows it updated), then releases the table locks. Returns one
-     * message per index that could not be updated (empty when all is well).
+     * Forces the data to the disk, brings the touched tables' indexes up to date (incrementally,
+     * under each index's lock -- keys for the rows this transaction appended and re-keyed rows it
+     * updated), then releases the table locks, always.
+     *
+     * @param problems receives one message per index that could not be updated
+     * @throws IOException if the data could not be saved; the transaction is then rolled back, or
+     *         if that is impossible too, left for {@link Recovery}
      */
-    public java.util.List<String> commit() {
-        java.util.List<String> problems = new java.util.ArrayList<>();
+    public void commit(java.util.List<String> problems) throws IOException {
         try {
-            for (TableTxn t : tables.values()) {
-                try {
+            try {
+                for (TableTxn t : tables.values()) {
                     sync(t.path);
-                } catch (IOException e) {
-                    problems.add(t.name + ": data written but not confirmed on disk (" + e.getMessage() + ")");
                 }
+                if (journal != null) {
+                    journal.commit(); // the moment that decides
+                }
+            } catch (IOException e) {
+                throw new IOException(e.getMessage() + "; " + undoFailedCommit(e), e);
             }
             if (maintainIndexes) {
                 for (TableTxn t : tables.values()) {
-                    try {
-                        long current;
-                        try (RandomAccessFile raf = new RandomAccessFile(t.path, "r")) {
-                            current = RegionLock.authoritativeRecordCount(raf);
-                        }
-                        long[] appended = new long[(int) Math.max(0, current - t.originalCount)];
-                        for (int i = 0; i < appended.length; i++) {
-                            appended[i] = t.originalCount + 1 + i;
-                        }
-                        long[] changed = new long[t.oldRecords.size()];
-                        int i = 0;
-                        for (Integer recno : t.oldRecords.keySet()) {
-                            changed[i++] = recno;
-                        }
-                        long timeout = lockTimeoutMs < 0 ? NtxMaintainer.DEFAULT_LOCK_TIMEOUT_MS : lockTimeoutMs;
-                        try (RegionLock.RecordProbe probe = lockScheme.recordProbe(t.path)) {
-                            problems.addAll(NtxMaintainer.insertKeys(folder, t.name, charset, appended, timeout, probe).failed);
-                            problems.addAll(NtxMaintainer.updateKeys(folder, t.name, charset, changed, timeout, probe).failed);
-                        }
-                    } catch (IOException | RuntimeException e) {
-                        problems.add(t.name + ": indexes not updated at commit (" + e.getMessage() + ")");
-                    }
+                    updateIndexes(t, problems);
                 }
             }
+            finishJournal();
         } finally {
             releaseAll();
         }
-        return problems;
+    }
+
+    private String undoFailedCommit(IOException failure) {
+        try {
+            undoAll();
+            return "the transaction was rolled back";
+        } catch (IOException e) {
+            failure.addSuppressed(e);
+            return journal != null ? "the changes will be undone at the next connection"
+                : "the changes may be saved in part";
+        }
+    }
+
+    private void updateIndexes(TableTxn t, java.util.List<String> problems) {
+        try {
+            long current;
+            try (RandomAccessFile raf = new RandomAccessFile(t.path, "r")) {
+                current = RegionLock.authoritativeRecordCount(raf);
+            }
+            long[] appended = new long[(int) Math.max(0, current - t.originalCount)];
+            for (int i = 0; i < appended.length; i++) {
+                appended[i] = t.originalCount + 1 + i;
+            }
+            long[] changed = new long[t.oldRecords.size()];
+            int i = 0;
+            for (Integer recno : t.oldRecords.keySet()) {
+                changed[i++] = recno;
+            }
+            long timeout = lockTimeoutMs < 0 ? NtxMaintainer.DEFAULT_LOCK_TIMEOUT_MS : lockTimeoutMs;
+            try (RegionLock.RecordProbe probe = lockScheme.recordProbe(t.path)) {
+                problems.addAll(NtxMaintainer.insertKeys(folder, t.name, charset, appended, timeout, probe).failed);
+                problems.addAll(NtxMaintainer.updateKeys(folder, t.name, charset, changed, timeout, probe).failed);
+            }
+        } catch (IOException | RuntimeException e) {
+            problems.add(t.name + ": indexes not updated at commit (" + e.getMessage() + ")");
+        }
     }
 
     /**
      * Undoes every change, then releases locks. Every table is attempted even if one fails.
      *
-     * @throws IOException if a table could not be restored; its data may be partly changed
+     * @throws IOException if a table could not be restored; {@link Recovery} will try again
      */
     public void rollback() throws IOException {
-        IOException failure = null;
         try {
-            for (TableTxn t : tables.values()) {
-                try {
-                    t.undo();
-                } catch (IOException e) {
-                    if (failure == null) {
-                        failure = new IOException("Rollback of table " + t.name + " failed: "
-                            + e.getMessage(), e);
-                    } else {
-                        failure.addSuppressed(e);
-                    }
-                }
-            }
+            undoAll();
         } finally {
             releaseAll();
         }
+    }
+
+    /** Restores every table and ends the journal; if one fails the journal stays for recovery. */
+    private void undoAll() throws IOException {
+        IOException failure = null;
+        for (TableTxn t : tables.values()) {
+            try {
+                t.undo(journalMode == JournalMode.ON);
+            } catch (IOException e) {
+                if (failure == null) {
+                    failure = new IOException("Rollback of table " + t.name + " failed: "
+                        + e.getMessage(), e);
+                } else {
+                    failure.addSuppressed(e);
+                }
+            }
+        }
         if (failure != null) {
             throw failure;
+        }
+        finishJournal();
+    }
+
+    private void finishJournal() {
+        if (journal != null) {
+            journal.finish();
+            journal = null;
         }
     }
 
     /** Forces a table's data (and memo) to the disk, so a committed change survives a power cut. */
     private static void sync(String dbfPath) throws IOException {
+        if (!new java.io.File(dbfPath).isFile()) {
+            throw new java.io.FileNotFoundException(dbfPath + " is no longer there");
+        }
         String base = dbfPath.substring(0, dbfPath.length() - 4);
         for (String path : new String[] { base + ".dbt", base + ".fpt", dbfPath }) {
             if (new java.io.File(path).isFile()) {
@@ -178,6 +254,10 @@ public final class Transaction {
     }
 
     private void releaseAll() {
+        if (journal != null) {
+            journal.abandon(); // could not be undone: for Recovery
+            journal = null;
+        }
         for (TableTxn t : tables.values()) {
             t.lock.close();
         }
@@ -212,25 +292,15 @@ public final class Transaction {
             }
         }
 
-        void undo() throws IOException {
-            try (RandomAccessFile raf = new RandomAccessFile(path, "rw")) {
-                // 1. Restore overwritten records.
+        void undo(boolean sync) throws IOException {
+            try (TableFile table = new TableFile(path)) {
                 for (Map.Entry<Integer, byte[]> e : oldRecords.entrySet()) {
-                    long offset = headerSize + (long) (e.getKey() - 1) * recordSize;
-                    raf.seek(offset);
-                    raf.write(e.getValue());
+                    table.write(e.getKey(), e.getValue());
                 }
-                // 2. Drop appended rows: truncate to the original record count.
-                long dataEnd = headerSize + originalCount * recordSize;
-                raf.setLength(dataEnd + 1);
-                raf.seek(dataEnd);
-                raf.write(0x1A); // EOF marker
-                // 3. Restore the header record count (little-endian uint32 @ offset 4).
-                raf.seek(4);
-                raf.write((int) (originalCount & 0xFF));
-                raf.write((int) ((originalCount >>> 8) & 0xFF));
-                raf.write((int) ((originalCount >>> 16) & 0xFF));
-                raf.write((int) ((originalCount >>> 24) & 0xFF));
+                table.truncate(originalCount);
+                if (sync) {
+                    table.sync(); // before the journal goes
+                }
             }
         }
 

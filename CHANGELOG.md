@@ -10,6 +10,26 @@ Release jars are always compiled with `--release 8` (they run on Java 8 to 25).
 
 ---
 
+## [1.6.0] - 2026-12-25
+
+### Fixed
+- Calculated columns report their real type. `YEAR(D)`, `IIF(...)`, `CAST(...)`, `COALESCE(...)`, `CEILING(N)` and
+  others were reported as `CHAR` although their values are numbers or dates. The values themselves have not changed.
+  When the results of `IIF` or `CASE` mix numbers and text, the column is `CHAR`, as in Jet.
+- `NOW()` and FoxPro date-time (`T`) columns are reported as `TIMESTAMP`.
+- `commit()` throws an `SQLException` (SQLState 58030) when the data cannot be saved to the disk, for example because
+  the network drive is gone, and the transaction is rolled back. Before, this was only a warning, or nothing at all.
+- A program that was killed during a transaction left its unfinished changes in the files. They are now undone at the next
+  connection. During a transaction the data folder contains a `dbfjdbc-….journal` file for this.
+
+### Removed
+- The undocumented JVM option `dbf.insert.bulk=off`, which lost rows in batch inserts.
+
+### Added
+- Connection option `journal=on|fast|off` for this crash protection; the default is `on`. Each statement in a transaction
+  waits for the disk once, which took about 2 ms on an SSD. Batches wait once per 4 MB, or once per batch if smaller.
+- `docs/developer-guide.md`: how the code works and how to change it.
+
 ## [1.5.0] - 2026-12-24
 
 ### Added

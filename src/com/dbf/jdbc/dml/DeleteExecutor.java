@@ -69,6 +69,7 @@ public class DeleteExecutor extends DmlSupport {
                     connection.beginRecordWrite(tableName, toIntArray(candidates));
                 try {
                     try (DbfWriter writer = new DbfWriter(filePath, getCharset())) {
+                        RecordChanges changes = new RecordChanges(tableName, writer);
                         for (int recno : candidates) {
                             byte[] original = writer.readRecord(recno);
                             if (original == null || original[0] == DbfFormat.RECORD_DELETED) {
@@ -78,12 +79,12 @@ public class DeleteExecutor extends DmlSupport {
                                     reader.decodeRecord(original, whereMask), recno)) {
                                 continue;
                             }
-                            // Capture original bytes (incl. the deleted flag) for rollback.
-                            connection.captureOriginal(tableName, recno, original);
-                            if (writer.deleteRecord(recno)) {
-                                affected++;
-                            }
+                            byte[] deleted = original.clone();
+                            deleted[0] = DbfFormat.RECORD_DELETED;
+                            changes.add(recno, original, deleted);
+                            affected++;
                         }
+                        changes.write();
                     }
                     // xBase DELETE only sets the deleted flag: index keys don't
                     // change (Clipper keeps deleted records in its indexes), so

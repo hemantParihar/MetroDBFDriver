@@ -14,7 +14,6 @@ import com.dbf.jdbc.engine.operator.ExpressionProjectionOperator;
 import com.dbf.jdbc.engine.operator.ExternalMergeSortOperator;
 import com.dbf.jdbc.engine.operator.FieldAwareStream;
 import com.dbf.jdbc.engine.operator.GraceHashJoinOperator;
-import com.dbf.jdbc.engine.operator.HashJoinOperator;
 import com.dbf.jdbc.engine.operator.LimitOperator;
 import com.dbf.jdbc.engine.operator.ProjectedReaderStream;
 import com.dbf.jdbc.engine.operator.RecnoListScanOperator;
@@ -378,7 +377,7 @@ public class QueryPlanner extends StatementComponent {
                 stream.getColumnNames(), rightScan.getColumnNames());
 
             stream = new GraceHashJoinOperator(stream, rightScan, keys[0], keys[1],
-                HashJoinOperator.JoinType.valueOf(join.getJoinType().name()));
+                join.getJoinType());
         }
         return stream;
     }

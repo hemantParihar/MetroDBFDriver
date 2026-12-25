@@ -10,6 +10,8 @@ import java.util.concurrent.Executor;
 import com.dbf.jdbc.lock.LockScheme;
 import com.dbf.jdbc.lock.LockTimeoutException;
 import com.dbf.jdbc.lock.WriteLock;
+import com.dbf.jdbc.tx.JournalMode;
+import com.dbf.jdbc.tx.Recovery;
 import com.dbf.jdbc.tx.Transaction;
 
 /**
@@ -48,6 +50,9 @@ public class DBFConnection implements Connection {
     // wait forever (the pre-2026-10 behaviour), 0 = fail immediately.
     public static final long DEFAULT_LOCK_TIMEOUT_MS = 10_000;
     private volatile long lockTimeoutMs = DEFAULT_LOCK_TIMEOUT_MS;
+    private volatile JournalMode journalMode = JournalMode.ON;
+    /** Longest wait for a table while undoing an interrupted transaction; it is tried again later. */
+    private static final long RECOVERY_LOCK_TIMEOUT_MS = 2_000;
     // Open statements, so close() can release their file handles (a leaked
     // handle on Windows blocks a Clipper PACK/REINDEX that needs exclusive use).
     // Weak keys: a statement the application dropped can still be collected.
@@ -169,7 +174,6 @@ public class DBFConnection implements Connection {
             synchronized (txnLock) {
                 if (currentTxn != null) {
                     commitTransaction();
-                    currentTxn = null;
                 }
             }
         }
@@ -191,7 +195,6 @@ public class DBFConnection implements Connection {
         synchronized (txnLock) {
             if (currentTxn != null) {
                 commitTransaction();
-                currentTxn = null;
             }
         }
     }
@@ -307,6 +310,25 @@ public class DBFConnection implements Connection {
     /** Must precede every CREATE, ALTER and DROP. */
     public void beginDdl() throws SQLException {
         checkWritable();
+        synchronized (txnLock) {
+            if (currentTxn == null) {
+                recover();
+            }
+        }
+    }
+
+    /** Crash protection of the transactions that start after the call. */
+    public void setJournalMode(JournalMode journalMode) {
+        this.journalMode = journalMode;
+    }
+
+    /** Undoes transactions whose program died in the middle; reports them as warnings. */
+    void recover() {
+        long timeout = lockTimeoutMs < 0 ? RECOVERY_LOCK_TIMEOUT_MS
+            : Math.min(lockTimeoutMs, RECOVERY_LOCK_TIMEOUT_MS);
+        for (String message : Recovery.run(path, lockScheme, timeout)) {
+            addWarning(new SQLWarning(message, "01000"));
+        }
     }
 
     /**
@@ -332,8 +354,9 @@ public class DBFConnection implements Connection {
         checkClosed();
         synchronized (txnLock) {
             if (currentTxn == null) {
+                recover();
                 currentTxn = new Transaction(path, resolveCharset(), indexWrite, lockScheme,
-                    lockTimeoutMs);
+                    lockTimeoutMs, journalMode);
             }
             try {
                 currentTxn.beginTable(table);
@@ -391,11 +414,32 @@ public class DBFConnection implements Connection {
         }
     }
 
-    /** Saves a record's original bytes for rollback (no-op outside a transaction). */
-    public void captureOriginal(String tableName, int recno, byte[] originalBytes) {
+    /**
+     * Tells the open transaction, if any, that a record is about to change. Call
+     * {@link #flushJournal()} before writing it.
+     */
+    public void recordChange(String tableName, int recno, byte[] before, byte[] after) throws IOException {
         synchronized (txnLock) {
             if (currentTxn != null) {
-                currentTxn.captureOriginal(normalizeTableName(tableName), recno, originalBytes);
+                currentTxn.recordChange(normalizeTableName(tableName), recno, before, after);
+            }
+        }
+    }
+
+    /** Tells the open transaction, if any, that records are about to be added; then {@link #flushJournal()}. */
+    public void recordAppend(String tableName, int firstRecno, byte[] records, int count) throws IOException {
+        synchronized (txnLock) {
+            if (currentTxn != null) {
+                currentTxn.recordAppend(normalizeTableName(tableName), firstRecno, records, count);
+            }
+        }
+    }
+
+    /** Must be called after announcing changes and before making them. */
+    public void flushJournal() throws IOException {
+        synchronized (txnLock) {
+            if (currentTxn != null) {
+                currentTxn.flushJournal();
             }
         }
     }
@@ -489,10 +533,22 @@ public class DBFConnection implements Connection {
         }
     }
 
-    /** Commits the open transaction (caller holds txnLock); index problems become warnings. */
-    private void commitTransaction() {
-        for (String problem : currentTxn.commit()) {
-            addWarning(new SQLWarning("At commit: " + problem, "01000"));
+    /**
+     * Commits and ends the open transaction (caller holds txnLock). Index problems become
+     * warnings; data that could not be saved to the disk is an error.
+     */
+    private void commitTransaction() throws SQLException {
+        Transaction txn = currentTxn;
+        currentTxn = null;
+        java.util.List<String> indexProblems = new java.util.ArrayList<>();
+        try {
+            txn.commit(indexProblems);
+        } catch (IOException e) {
+            throw new SQLException("Commit failed: " + e.getMessage(), "58030", e);
+        } finally {
+            for (String problem : indexProblems) {
+                addWarning(new SQLWarning("At commit: " + problem, "01000"));
+            }
         }
     }
 

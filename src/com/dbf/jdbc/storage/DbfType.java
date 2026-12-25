@@ -26,6 +26,7 @@ public enum DbfType {
     FLOAT    ('F', Types.NUMERIC, "java.lang.Double"),
     DOUBLE   ('O', Types.NUMERIC, "java.lang.Double"),
     DATE     ('D', Types.DATE,        "java.sql.Date"),
+    DATETIME ('T', Types.TIMESTAMP,   "java.sql.Timestamp"),
     LOGICAL  ('L', Types.BOOLEAN,     "java.lang.Boolean"),
     INTEGER  ('I', Types.NUMERIC,     "java.lang.Integer"),
     // Memo: a long character value. Reported as LONGVARCHAR with the type name

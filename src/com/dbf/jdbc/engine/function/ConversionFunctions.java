@@ -46,22 +46,19 @@ final class ConversionFunctions {
             Object v = args.get(0);
             if (v == null) return null;
             String type = str(args.get(1)).toUpperCase(Locale.ROOT).trim();
-            if (type.startsWith("INT") || type.equals("BIGINT") || type.equals("SMALLINT")
-                    || type.equals("TINYINT")) {
-                return (long) toDouble(v);
+            switch (FunctionLibrary.castType(type)) {
+                case 'N':
+                    if (FunctionLibrary.isIntegerType(type)) {
+                        return (long) toDouble(v);
+                    }
+                    return toDouble(v);
+                case 'L':
+                    return toBoolean(v);
+                case 'D':
+                    return java.sql.Date.valueOf(toDate(v));
+                default:
+                    return str(v); // CHAR/VARCHAR/TEXT/... and anything else
             }
-            if (type.startsWith("NUMERIC") || type.startsWith("DECIMAL")
-                    || type.startsWith("FLOAT") || type.startsWith("DOUBLE")
-                    || type.startsWith("REAL") || type.startsWith("DEC")) {
-                return toDouble(v);
-            }
-            if (type.startsWith("BOOL") || type.equals("LOGICAL")) {
-                return toBoolean(v);
-            }
-            if (type.startsWith("DATE")) {
-                return java.sql.Date.valueOf(toDate(v));
-            }
-            return str(v); // CHAR/VARCHAR/TEXT/... and anything else
         });
     }
 }

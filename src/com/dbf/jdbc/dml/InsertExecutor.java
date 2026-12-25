@@ -183,7 +183,10 @@ public class InsertExecutor extends DmlSupport {
                 mapped.add(values);
             }
 
-            int[] recordNumbers = writer.insertRecords(mapped);
+            int[] recordNumbers = writer.insertRecords(mapped, (first, records, count) -> {
+                connection.recordAppend(tableName, first, records, count);
+                connection.flushJournal();
+            });
             reportLossyValues(writer);
             int[] results = new int[recordNumbers.length];
             for (int i = 0; i < recordNumbers.length; i++) {

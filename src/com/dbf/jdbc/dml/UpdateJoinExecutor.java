@@ -217,6 +217,7 @@ public class UpdateJoinExecutor extends DmlSupport {
                                     writer.checkValue(setIdx[s], eval.evaluate(setExprs[s], combined));
                                 }
                             }
+                            RecordChanges changes = new RecordChanges(targetTable, writer);
                             for (int recno : candidates) {
                                 byte[] original = writer.readRecord(recno);
                                 if (original == null || original[0] == DbfFormat.RECORD_DELETED) {
@@ -234,11 +235,11 @@ public class UpdateJoinExecutor extends DmlSupport {
                                 byte[] updated = writer.encodeFields(original, setIdx, newVals);
                                 affected++;
                                 if (!java.util.Arrays.equals(updated, original)) {
-                                    connection.captureOriginal(targetTable, recno, original);
-                                    writer.writeRecord(recno, updated);
+                                    changes.add(recno, original, updated);
                                     changedRecnos.add((long) recno);
                                 }
                             }
+                            changes.write();
                             reportLossyValues(writer);
                         }
                         maintainIndexesAfterUpdate(targetTable, changedRecnos);

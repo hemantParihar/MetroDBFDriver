@@ -54,6 +54,52 @@ public abstract class DmlSupport extends StatementComponent {
         }
     }
 
+    /**
+     * The changed records of one statement. They are written in groups: first a whole group goes
+     * to the transaction's journal, then to the table, so the journal is flushed once per group.
+     */
+    protected final class RecordChanges {
+        private static final int GROUP_BYTES = 4 << 20;
+
+        private final String table;
+        private final DbfWriter writer;
+        private final List<Integer> recnos = new ArrayList<>();
+        private final List<byte[]> originals = new ArrayList<>();
+        private final List<byte[]> updates = new ArrayList<>();
+        private long bytes;
+
+        RecordChanges(String table, DbfWriter writer) {
+            this.table = table;
+            this.writer = writer;
+        }
+
+        /** Each record may be added once per statement. */
+        void add(int recno, byte[] original, byte[] updated) throws IOException {
+            recnos.add(recno);
+            originals.add(original);
+            updates.add(updated);
+            bytes += original.length + updated.length;
+            if (bytes >= GROUP_BYTES) {
+                write();
+            }
+        }
+
+        /** Writes what is left; call it after the last {@link #add}. */
+        void write() throws IOException {
+            for (int i = 0; i < recnos.size(); i++) {
+                connection.recordChange(table, recnos.get(i), originals.get(i), updates.get(i));
+            }
+            connection.flushJournal();
+            for (int i = 0; i < recnos.size(); i++) {
+                writer.writeRecord(recnos.get(i), updates.get(i));
+            }
+            recnos.clear();
+            originals.clear();
+            updates.clear();
+            bytes = 0;
+        }
+    }
+
     /** One warning (SQLState 01004) per column in which text was cut or could not be encoded. */
     protected void reportLossyValues(DbfWriter writer) {
         for (String problem : writer.getLossyColumns()) {

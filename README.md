@@ -41,7 +41,7 @@ If your files hold text in an older code page, add it to the URL: `jdbc:dbf:C:/d
 - **SQL:** `SELECT` with joins, `GROUP BY`, `HAVING`, `ORDER BY`, `TOP`/`LIMIT` and more than 80 functions; `INSERT`, `UPDATE`, `DELETE`; `CREATE`, `ALTER` and `DROP TABLE`.
 - **Memo fields:** `.DBT` (dBASE, Clipper) and `.FPT` (FoxPro).
 - **Clipper `.NTX` indexes:** used for searches with `indexRead=on` and kept up to date with `indexWrite=on`. The keys are checked byte for byte against CA-Clipper 5.2e and Harbour.
-- **Transactions:** `commit()` and `rollback()`.
+- **Transactions:** `commit()` and `rollback()`. If the program is killed or the power fails before `commit()`, the changes are undone at the next connection.
 - **Shared files:** the same record and append locks as Clipper and Harbour programs, so both can use the tables together.
 - **Jet compatibility:** `matchJet=true` treats trailing spaces as the Microsoft dBase ODBC driver does.
 
