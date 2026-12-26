@@ -6,7 +6,7 @@ MetroDBFDriver is a pure-Java JDBC driver that reads and writes `.dbf` files wit
 
 ## Quickstart
 
-1. Download `dbf-jdbc-driver-1.4.0.jar` from [Releases](https://github.com/hemantParihar/MetroDBFDriver/releases/latest) and put it on the classpath. It needs Java 8 or later and has no dependencies.
+1. Download `dbf-jdbc-driver-1.6.1.jar` from [Releases](https://github.com/hemantParihar/MetroDBFDriver/releases/latest) and put it on the classpath. It needs Java 8 or later and has no dependencies.
 2. Connect to the **folder** that holds the files. Each `.dbf` in it is a table.
 
 ```java
@@ -31,7 +31,7 @@ public class ReadDbf {
 Save it as `ReadDbf.java`, create the folder `C:/data`, and run it (Java 11 or later runs a source file directly):
 
 ```bash
-java -cp dbf-jdbc-driver-1.4.0.jar ReadDbf.java
+java -cp dbf-jdbc-driver-1.6.1.jar ReadDbf.java
 ```
 
 If your files hold text in an older code page, add it to the URL: `jdbc:dbf:C:/data;charset=Cp1252`.
