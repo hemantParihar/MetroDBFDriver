@@ -10,6 +10,7 @@ import com.dbf.jdbc.index.ntx.NtxMaintainer;
 import com.dbf.jdbc.lock.LockScheme;
 import com.dbf.jdbc.lock.RegionLock;
 import com.dbf.jdbc.lock.WriteLock;
+import com.dbf.jdbc.storage.DbfWriter;
 
 /**
  * A manual transaction (used when {@code autoCommit} is off): records enough to
@@ -27,6 +28,9 @@ import com.dbf.jdbc.lock.WriteLock;
  * rollback the indexes still match the restored (original) data, so no
  * index-specific undo is needed.
  *
+ * <p>New rows are held in memory until {@link #writeHeldRows} so that many small INSERTs need
+ * only one journal entry and one write. Whoever reads a table must call that first.
+ *
  * <p>The same information goes to a {@link Journal} file before each change, so that
  * {@link Recovery} can undo the transaction if the program dies.
  */
@@ -39,17 +43,26 @@ public final class Transaction {
     private final long lockTimeoutMs;
     private final JournalMode journalMode;
     private final Map<String, TableTxn> tables = new LinkedHashMap<>();
-    private Journal journal; // created by the first change
+    private Journal journal; // set by the first change
+    private Journal spare;
 
-    /** @param lockTimeoutMs max wait for each table lock (negative = forever) */
+    /** Most rows held in memory, in bytes, for all tables together. */
+    private static final int MAX_HELD_BYTES = 4 << 20;
+    private int heldBytes;
+
+    /**
+     * @param lockTimeoutMs max wait for each table lock (negative = forever)
+     * @param spare the journal of the connection's previous transaction, or null
+     */
     public Transaction(String folder, Charset charset, boolean maintainIndexes,
-            LockScheme lockScheme, long lockTimeoutMs, JournalMode journalMode) {
+            LockScheme lockScheme, long lockTimeoutMs, JournalMode journalMode, Journal spare) {
         this.folder = folder;
         this.charset = charset;
         this.maintainIndexes = maintainIndexes;
         this.lockScheme = lockScheme;
         this.lockTimeoutMs = lockTimeoutMs;
         this.journalMode = journalMode;
+        this.spare = spare;
     }
 
     /**
@@ -87,6 +100,7 @@ public final class Transaction {
         if (t == null) {
             return;
         }
+        t.changed = true;
         // Appended rows are removed by truncation; for the others the first capture is the original
         boolean appended = recno > t.originalCount;
         if (!appended && !t.oldRecords.containsKey(recno)) {
@@ -104,8 +118,74 @@ public final class Transaction {
     /** Announces {@code count} new records; same rule as for {@link #recordChange}. */
     public void recordAppend(String tableName, int firstRecno, byte[] records, int count) throws IOException {
         TableTxn t = tables.get(tableName.toUpperCase(java.util.Locale.ROOT));
-        if (t != null && openJournal(t)) {
+        if (t == null) {
+            return;
+        }
+        t.changed = true;
+        if (openJournal(t)) {
             journal.append(t.name, firstRecno, records, count, t.recordSize);
+        }
+    }
+
+    /** True if new records of this size may be given to {@link #holdRows}. */
+    public boolean canHold(long bytes) throws IOException {
+        if (bytes > MAX_HELD_BYTES) {
+            return false;
+        }
+        if (heldBytes + bytes > MAX_HELD_BYTES) {
+            writeHeldRows(null);
+        }
+        return true;
+    }
+
+    /**
+     * Keeps new records in memory for now.
+     *
+     * @param count the number of records in the file
+     * @return the RECNO the first of them will get
+     */
+    public int holdRows(String tableName, byte[] records, int count) {
+        TableTxn t = tables.get(tableName.toUpperCase(java.util.Locale.ROOT));
+        int first = count + t.held.size() / t.recordSize + 1;
+        t.held.write(records, 0, records.length);
+        heldBytes += records.length;
+        return first;
+    }
+
+    /**
+     * Writes the held rows to their tables.
+     *
+     * @param sql only for tables whose name occurs in this text; null = for all
+     */
+    public void writeHeldRows(String sql) throws IOException {
+        if (heldBytes == 0) {
+            return;
+        }
+        String text = sql == null ? null : sql.toUpperCase(java.util.Locale.ROOT);
+        java.util.List<TableTxn> due = new java.util.ArrayList<>();
+        java.util.List<DbfWriter> writers = new java.util.ArrayList<>();
+        try {
+            for (Map.Entry<String, TableTxn> e : tables.entrySet()) {
+                TableTxn t = e.getValue();
+                if (t.held.size() > 0 && (text == null || text.contains(e.getKey()))) {
+                    DbfWriter writer = new DbfWriter(t.path, charset);
+                    due.add(t);
+                    writers.add(writer);
+                    recordAppend(t.name, writer.getRecordCount() + 1, t.held.toByteArray(),
+                        t.held.size() / t.recordSize);
+                }
+            }
+            flushJournal(); // once for all tables
+            for (int i = 0; i < due.size(); i++) {
+                TableTxn t = due.get(i);
+                writers.get(i).appendRecords(t.held.toByteArray());
+                heldBytes -= t.held.size();
+                t.held = new java.io.ByteArrayOutputStream();
+            }
+        } finally {
+            for (DbfWriter writer : writers) {
+                writer.close();
+            }
         }
     }
 
@@ -121,7 +201,10 @@ public final class Transaction {
             return false;
         }
         if (journal == null) {
-            journal = Journal.create(folder, journalMode == JournalMode.ON, maintainIndexes);
+            Journal file = spare != null ? spare : Journal.create(folder);
+            spare = null;
+            journal = file; // first, so that releaseAll closes it if this fails
+            file.start(journalMode == JournalMode.ON, maintainIndexes);
         }
         if (!journal.hasTable(t.name)) {
             journal.table(t.name, t.originalCount, t.headerSize, t.recordSize);
@@ -141,8 +224,11 @@ public final class Transaction {
     public void commit(java.util.List<String> problems) throws IOException {
         try {
             try {
+                writeHeldRows(null);
                 for (TableTxn t : tables.values()) {
-                    sync(t.path);
+                    if (t.changed) {
+                        sync(t.path);
+                    }
                 }
                 if (journal != null) {
                     journal.commit(); // the moment that decides
@@ -152,7 +238,9 @@ public final class Transaction {
             }
             if (maintainIndexes) {
                 for (TableTxn t : tables.values()) {
-                    updateIndexes(t, problems);
+                    if (t.changed) {
+                        updateIndexes(t, problems);
+                    }
                 }
             }
             finishJournal();
@@ -214,8 +302,11 @@ public final class Transaction {
     private void undoAll() throws IOException {
         IOException failure = null;
         for (TableTxn t : tables.values()) {
+            if (!t.changed) {
+                continue; // at most held rows, which are simply dropped
+            }
             try {
-                t.undo(journalMode == JournalMode.ON);
+                t.undo(journal != null);
             } catch (IOException e) {
                 if (failure == null) {
                     failure = new IOException("Rollback of table " + t.name + " failed: "
@@ -228,14 +319,29 @@ public final class Transaction {
         if (failure != null) {
             throw failure;
         }
+        if (journal != null) {
+            try {
+                journal.undone();
+            } catch (IOException e) {
+                // the tables are restored; undoing them again would do no harm
+            }
+        }
         finishJournal();
     }
 
     private void finishJournal() {
         if (journal != null) {
             journal.finish();
+            spare = journal;
             journal = null;
         }
+    }
+
+    /** After the end of the transaction: the journal for the connection's next one, or null. */
+    public Journal takeJournal() {
+        Journal j = spare;
+        spare = null;
+        return j;
     }
 
     /** Forces a table's data (and memo) to the disk, so a committed change survives a power cut. */
@@ -274,6 +380,8 @@ public final class Transaction {
         int recordSize;
         long originalCount;
         final Map<Integer, byte[]> oldRecords = new LinkedHashMap<>();
+        java.io.ByteArrayOutputStream held = new java.io.ByteArrayOutputStream(); // new rows not in the file yet
+        boolean changed; // something was, or is about to be, written to the file
 
         TableTxn(String name, String path, WriteLock lock) {
             this.name = name;

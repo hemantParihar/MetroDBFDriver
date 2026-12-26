@@ -199,7 +199,7 @@ public class DBFDriver implements Driver {
     }
     
     /** Driver version -- single source of truth (also used by DatabaseMetaData). See CHANGELOG.md. */
-    public static final String VERSION = "1.6.0";
+    public static final String VERSION = "1.6.1";
     public static final int MAJOR_VERSION = 1;
     public static final int MINOR_VERSION = 6;
 

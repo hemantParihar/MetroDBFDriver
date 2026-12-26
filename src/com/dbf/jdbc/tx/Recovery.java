@@ -45,6 +45,10 @@ public final class Recovery {
                     journal.discardIfOld(); // no change was made yet
                     continue;
                 }
+                if (journal.finished) {
+                    journal.finish(); // the program ended without closing its connection
+                    continue;
+                }
                 recover(folder, journal, scheme, lockTimeoutMs, messages);
             } catch (NoSuchFileException e) {
                 // another program was faster

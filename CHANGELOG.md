@@ -10,6 +10,19 @@ Release jars are always compiled with `--release 8` (they run on Java 8 to 25).
 
 ---
 
+## [1.6.1] - 2026-12-26
+
+### Changed
+- Many small `INSERT`s in a transaction are as fast with `journal=on` as without a journal. New rows are held in memory
+  until `commit()`, until a statement names their table, or until they reach 4 MB. Other programs and connections
+  therefore see them later than before, usually at `commit()`.
+- A connection keeps its `dbfjdbc-….journal` file for its next transactions and deletes it when it is closed.
+
+### Fixed
+- `journal=fast`: a power cut shortly after `commit()` could make the next connection undo the committed transaction.
+  With 1.6.0, use `journal=on`.
+- A power cut shortly after `rollback()` could do the same to a later transaction that wrote the same values.
+
 ## [1.6.0] - 2026-12-25
 
 ### Fixed

@@ -26,9 +26,15 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.zip.CRC32;
 
 /**
- * The undo journal of one transaction: a file {@code dbfjdbc-*.journal} in the data folder that
+ * The undo journal of a connection's open transaction: a file {@code dbfjdbc-*.journal} in the data folder that
  * says how to take back every change, written <em>before</em> the change itself. If the program
  * dies, the next connection finds the file and {@link Recovery} undoes the transaction.
+ *
+ * <p>The connection keeps the file for its next transactions, because creating and deleting one
+ * each time takes longer than writing it, and deletes it when it closes. Each transaction starts
+ * after the entries of the previous one and never overwrites them: a power cut in between could
+ * destroy the commit entry of the previous transaction but keep its changes. Only the last
+ * transaction in the file matters to recovery.
  *
  * <p>The owner holds a lock on one byte of the file for as long as it lives; the system drops the
  * lock when the program ends, however it ends. So a journal that can be locked has no owner.
@@ -36,11 +42,14 @@ import java.util.zip.CRC32;
  * <p>Format: entries of {@code int length, byte type, data, int crc32}. A last entry that is cut
  * off or damaged is ignored: the change it describes was never made.
  */
-final class Journal {
+public final class Journal {
 
     private static final String PREFIX = "dbfjdbc-";
     private static final String SUFFIX = ".journal";
-    private static final long MAGIC = 0x4442464A524E4C31L; // "DBFJRNL1"
+    private static final long MAGIC_1 = 0x4442464A524E4C31L; // "DBFJRNL1": 1.6.0, one transaction per file
+    private static final long MAGIC = 0x4442464A524E4C32L; // "DBFJRNL2"
+    /** When the file is larger than this after a transaction, it is emptied. */
+    private static final int KEEP_BYTES = 1 << 20;
     private static final long LOCK_POSITION = 1L << 40; // far beyond the data, which stays readable
 
     static final byte START = 'S';
@@ -48,6 +57,7 @@ final class Journal {
     static final byte CHANGE = 'C';
     static final byte APPEND = 'A';
     static final byte COMMIT = 'K';
+    static final byte FINISHED = 'U';
 
     /**
      * Journals open in this JVM. They must not even be opened to test their lock: on Linux,
@@ -57,20 +67,35 @@ final class Journal {
 
     private final Path path;
     private final FileChannel channel;
-    private final boolean sync;
+    private boolean sync;
+    private long position;
     private final ByteArrayOutputStream pending = new ByteArrayOutputStream();
     private final Map<String, Integer> tables = new HashMap<>();
 
-    private Journal(Path path, FileChannel channel, boolean sync) {
+    private Journal(Path path, FileChannel channel) {
         this.path = path;
         this.channel = channel;
-        this.sync = sync;
     }
 
     // ==================== writing ====================
 
-    /** @param indexes whether the transaction updates indexes at commit */
-    static Journal create(String folder, boolean sync, boolean indexes) throws IOException {
+    /**
+     * Starts a transaction.
+     *
+     * @param sync force every entry to the disk
+     * @param indexes whether the transaction updates indexes at commit
+     */
+    void start(boolean sync, boolean indexes) throws IOException {
+        this.sync = sync;
+        pending.reset();
+        tables.clear();
+        DataOutputStream out = begin(START);
+        out.writeLong(MAGIC);
+        out.writeBoolean(indexes);
+        end();
+    }
+
+    static Journal create(String folder) throws IOException {
         while (true) {
             // names sort by age: recovery undoes the newest transaction first
             Path path = new File(folder, String.format("%s%013x-%s%s", PREFIX, System.currentTimeMillis(),
@@ -83,14 +108,8 @@ final class Journal {
                     StandardOpenOption.WRITE);
                 // Nothing is written before the lock is held: a file with content was locked
                 if (lock(channel) != null) {
-                    Journal journal = new Journal(path, channel, sync);
-                    DataOutputStream out = journal.begin(START);
-                    out.writeLong(MAGIC);
-                    out.writeBoolean(indexes);
-                    journal.end();
-                    if (sync) {
-                        syncFolder(path.getParent());
-                    }
+                    Journal journal = new Journal(path, channel);
+                    syncFolder(path.getParent());
                     ready = true;
                     return journal;
                 }
@@ -171,14 +190,19 @@ final class Journal {
 
     /** Must return before the changes announced so far are written to the table. */
     void flush() throws IOException {
+        flush(sync);
+    }
+
+    private void flush(boolean force) throws IOException {
         if (pending.size() > 0) {
             ByteBuffer data = ByteBuffer.wrap(pending.toByteArray());
-            channel.position(channel.size());
+            long to = position;
             while (data.hasRemaining()) {
-                channel.write(data);
+                to += channel.write(data, to);
             }
+            position = to;
             pending.reset();
-            if (sync) {
+            if (force) {
                 channel.force(false);
             }
         }
@@ -186,24 +210,51 @@ final class Journal {
 
     /** From here on the transaction is committed: recovery only repairs the indexes. */
     void commit() throws IOException {
-        long size = channel.size();
+        long size = position;
         try {
-            begin(COMMIT);
-            end();
-            flush();
+            finalEntry(COMMIT, true);
         } catch (IOException e) {
             channel.truncate(size); // not committed after all
+            position = size;
+            pending.reset();
             throw e;
         }
     }
 
-    /** The transaction is over: the journal is emptied and deleted. */
+    /** The tables are restored: from here on recovery has nothing to do. */
+    void undone() throws IOException {
+        pending.reset();
+        finalEntry(FINISHED, true);
+    }
+
+    /**
+     * The entry that ends a transaction is forced to the disk in fast mode too. Otherwise a power
+     * cut could lose it but keep the entries before it, and recovery would undo a transaction that
+     * was committed.
+     */
+    private void finalEntry(byte type, boolean force) throws IOException {
+        begin(type);
+        end();
+        flush(force);
+    }
+
+    /** The transaction is over, its indexes are up to date: the file is free for the next one. */
     void finish() {
         try {
-            channel.truncate(0);
+            if (position > KEEP_BYTES) {
+                channel.truncate(0);
+                channel.force(true);
+                position = 0;
+            } else {
+                finalEntry(FINISHED, false);
+            }
         } catch (IOException e) {
-            // committed or undone already: recovery would find nothing to do
+            // committed or undone already: recovery would only rebuild the indexes once more
         }
+    }
+
+    /** Deletes the file; only between transactions. */
+    public void close() {
         abandon();
         delete(path);
     }
@@ -276,6 +327,8 @@ final class Journal {
         private long blockStart;
         final List<TableChanges> tables = new ArrayList<>();
         boolean committed;
+        /** Nothing is left to do. */
+        boolean finished;
         boolean indexes;
         boolean started;
         private static final int BLOCK_BYTES = 1 << 20;
@@ -324,11 +377,15 @@ final class Journal {
                 }
                 data.limit(length);
                 byte type = data.get();
-                if (!started) {
-                    if (type != START || data.getLong() != MAGIC) {
+                if (!started || type == START) {
+                    long magic = type == START ? data.getLong() : 0;
+                    if (magic != MAGIC && magic != MAGIC_1) {
                         throw new IOException("not a journal of this driver version");
                     }
                     indexes = data.get() != 0;
+                    tables.clear(); // an earlier transaction of the same connection is over
+                    committed = false;
+                    finished = false;
                     started = true;
                 } else if (type == TABLE) {
                     TableChanges t = new TableChanges();
@@ -353,6 +410,8 @@ final class Journal {
                     t.appends.add(run);
                 } else if (type == COMMIT) {
                     committed = true;
+                } else if (type == FINISHED) {
+                    finished = true;
                 }
                 position += 8L + length;
             }

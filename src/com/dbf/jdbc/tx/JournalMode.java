@@ -6,7 +6,7 @@ import java.util.Locale;
 public enum JournalMode {
     /** Survives a killed program and a power cut: the journal is forced to the disk before each change. */
     ON,
-    /** Survives a killed program, not a power cut: nothing is forced to the disk before commit. */
+    /** Survives a killed program, not a power cut in the middle of it: the disk is waited for only at commit. */
     FAST,
     /** No journal: changes of an interrupted transaction stay in the files. */
     OFF;

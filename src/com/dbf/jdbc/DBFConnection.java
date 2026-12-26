@@ -7,9 +7,12 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.Executor;
 
+import com.dbf.jdbc.error.SQLExceptionFactory;
 import com.dbf.jdbc.lock.LockScheme;
 import com.dbf.jdbc.lock.LockTimeoutException;
 import com.dbf.jdbc.lock.WriteLock;
+import com.dbf.jdbc.storage.DbfWriter;
+import com.dbf.jdbc.tx.Journal;
 import com.dbf.jdbc.tx.JournalMode;
 import com.dbf.jdbc.tx.Recovery;
 import com.dbf.jdbc.tx.Transaction;
@@ -72,6 +75,7 @@ public class DBFConnection implements Connection {
     // Manual-transaction state (only used when autoCommit is off). Guarded by txnLock.
     private final Object txnLock = new Object();
     private Transaction currentTxn = null;
+    private Journal journal = null; // kept for the next transaction while none is open
 
     public DBFConnection(String path, String charset) {
         this.path = path;
@@ -218,6 +222,8 @@ public class DBFConnection implements Connection {
                     txn.rollback();
                 } catch (IOException e) {
                     throw new SQLException(e.getMessage(), "40000", e);
+                } finally {
+                    journal = txn.takeJournal();
                 }
             }
         }
@@ -235,6 +241,12 @@ public class DBFConnection implements Connection {
             rollbackTransaction();
         } catch (SQLException e) {
             first = e;
+        }
+        synchronized (txnLock) {
+            if (journal != null) {
+                journal.close();
+                journal = null;
+            }
         }
         // Close every statement still open (and with it its result set and file
         // handles), as the JDBC spec requires.
@@ -356,7 +368,8 @@ public class DBFConnection implements Connection {
             if (currentTxn == null) {
                 recover();
                 currentTxn = new Transaction(path, resolveCharset(), indexWrite, lockScheme,
-                    lockTimeoutMs, journalMode);
+                    lockTimeoutMs, journalMode, journal);
+                journal = null;
             }
             try {
                 currentTxn.beginTable(table);
@@ -426,13 +439,57 @@ public class DBFConnection implements Connection {
         }
     }
 
-    /** Tells the open transaction, if any, that records are about to be added; then {@link #flushJournal()}. */
-    public void recordAppend(String tableName, int firstRecno, byte[] records, int count) throws IOException {
+    /**
+     * Must precede every statement that may read or change a table: rows that the open transaction
+     * holds in memory are written to the file.
+     *
+     * @param sql only the tables named in it matter; null = all
+     */
+    public void writeHeldRows(String sql) throws SQLException {
         synchronized (txnLock) {
             if (currentTxn != null) {
-                currentTxn.recordAppend(normalizeTableName(tableName), firstRecno, records, count);
+                try {
+                    currentTxn.writeHeldRows(sql);
+                } catch (IOException e) {
+                    throw SQLExceptionFactory.writeError("Writing the rows of the open transaction", e);
+                }
             }
         }
+    }
+
+    /**
+     * Inserts rows: in a transaction they are held in memory, if there are not too many.
+     *
+     * @return their RECNOs
+     */
+    public int[] insertRows(String tableName, DbfWriter writer, java.util.List<Object[]> rows)
+            throws IOException {
+        synchronized (txnLock) {
+            if (currentTxn != null) {
+                return insertInTransaction(normalizeTableName(tableName), writer, rows);
+            }
+        }
+        return writer.insertRecords(rows);
+    }
+
+    private int[] insertInTransaction(String table, DbfWriter writer, java.util.List<Object[]> rows)
+            throws IOException {
+        if (!currentTxn.canHold((long) rows.size() * writer.getHeader().getRecordSize())) {
+            currentTxn.writeHeldRows(table);
+            return writer.insertRecords(rows, (first, records, count) -> {
+                currentTxn.recordAppend(table, first, records, count);
+                currentTxn.flushJournal();
+            });
+        }
+        int[] recordNumbers = new int[rows.size()];
+        if (recordNumbers.length > 0) {
+            byte[] records = writer.encodeRecords(rows);
+            int first = currentTxn.holdRows(table, records, writer.getRecordCount());
+            for (int i = 0; i < recordNumbers.length; i++) {
+                recordNumbers[i] = first + i;
+            }
+        }
+        return recordNumbers;
     }
 
     /** Must be called after announcing changes and before making them. */
@@ -546,6 +603,7 @@ public class DBFConnection implements Connection {
         } catch (IOException e) {
             throw new SQLException("Commit failed: " + e.getMessage(), "58030", e);
         } finally {
+            journal = txn.takeJournal();
             for (String problem : indexProblems) {
                 addWarning(new SQLWarning("At commit: " + problem, "01000"));
             }

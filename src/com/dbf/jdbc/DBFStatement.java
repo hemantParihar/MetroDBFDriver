@@ -116,6 +116,8 @@ public class DBFStatement implements Statement, StatementContext {
         try {
             SelectNode selectNode = new Parser(new StringReader(translate(sql)), connection.isMatchJet()).parseSelect();
 
+            connection.writeHeldRows(sql);
+
             // Open the base table. A derived-table FROM (subquery) has no base table
             // of its own -- its readers are opened inside the pipeline.
             String tableName = selectNode.getFrom().getTableName();
@@ -201,7 +203,11 @@ public class DBFStatement implements Statement, StatementContext {
     }
 
     private int dispatchUpdate(String sql) throws SQLException {
-        switch (leadingKeyword(sql)) {
+        String keyword = leadingKeyword(sql);
+        if (!keyword.equals("INSERT")) { // INSERT ... VALUES reads no table
+            connection.writeHeldRows(sql);
+        }
+        switch (keyword) {
             case "INSERT":
                 return new InsertExecutor(this).executeInsert(sql);
             case "UPDATE":

@@ -479,6 +479,7 @@ public class DBFDatabaseMetaData implements DatabaseMetaData {
 				dbf = new File(connection.getPath(), table + ".dbf");
 			}
 			if (dbf.exists()) {
+				connection.writeHeldRows(null);
 				try (DbfReader reader = new DbfReader(dbf.getPath(), getCharset())) {
 					List<DbfField> fields = reader.getHeader().getFields();
 					for (NtxPlanner.IndexInfo info

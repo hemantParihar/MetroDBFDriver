@@ -277,6 +277,39 @@ public class DbfWriter implements Closeable {
         }
     }
 
+    /** The records as they are stored, one after the other. Memo texts are written to the memo file. */
+    public byte[] encodeRecords(List<Object[]> rows) throws IOException {
+        fileLock.writeLock().lock();
+        try {
+            int recordSize = header.getRecordSize();
+            byte[] records = new byte[rows.size() * recordSize];
+            for (int i = 0; i < rows.size(); i++) {
+                byte[] record = createRecordData(rows.get(i));
+                record[0] = DbfFormat.RECORD_ACTIVE;
+                System.arraycopy(record, 0, records, i * recordSize, recordSize);
+            }
+            return records;
+        } finally {
+            fileLock.writeLock().unlock();
+        }
+    }
+
+    /** Appends records made by {@link #encodeRecords}. */
+    public void appendRecords(byte[] records) throws IOException {
+        fileLock.writeLock().lock();
+        try {
+            int count = getRecordCount();
+            long offset = header.getHeaderSize() + (long) count * header.getRecordSize();
+            file.seek(offset);
+            file.write(records);
+            file.writeByte(EOF_MARKER);
+            file.setLength(offset + records.length + 1);
+            writeCountAndDate(count + records.length / header.getRecordSize()); // last, as in insertRecords
+        } finally {
+            fileLock.writeLock().unlock();
+        }
+    }
+
     public boolean deleteRecord(int recordNumber) throws IOException {
         fileLock.writeLock().lock();
         try {
@@ -511,7 +544,8 @@ public class DbfWriter implements Closeable {
      * appends go -- stray bytes past the header count (left by an interrupted
      * write) are overwritten instead of being resurrected as rows.
      */
-    private int getRecordCount() throws IOException {
+    /** Number of records in the file now. */
+    public int getRecordCount() throws IOException {
         return (int) RegionLock.authoritativeRecordCount(file);
     }
 

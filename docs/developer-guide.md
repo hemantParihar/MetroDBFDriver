@@ -132,15 +132,16 @@ With `setAutoCommit(false)`, `Transaction` locks each table at its first write a
 
 Limits to know:
 
-- Changes go to the file at once, so other programs can see them before `commit()`.
+- Updates and deletes go to the file at once, so other programs can see them before `commit()`. New rows are held in memory (`Transaction.holdRows`).
+- Code that reads a table must first call `DBFConnection.writeHeldRows`, or it misses the held rows. `DBFStatement` does this for every statement except `INSERT`, for the tables whose name occurs in the SQL text.
 - A single statement in auto-commit mode is not protected against a crash. See [item 1](#10-what-to-improve-next).
 
 ### Undo after a crash
 
-1. Before its first change, a transaction creates a file `dbfjdbc-<time>-<random>.journal` in the data folder and locks one byte of it. The system releases that lock when the program ends, however it ends.
+1. Before the first change, the connection creates a file `dbfjdbc-<time>-<random>.journal` in the data folder and locks one byte of it. It uses the file for its later transactions too, each added after the one before, and deletes it when it closes. The system releases that lock when the program ends, however it ends.
 2. Every change is written to the journal before the table: the old and new bytes of a changed record, and a checksum of an added one. With `journal=on` the journal is also forced to the disk first.
-3. `commit()` forces the tables to the disk and then adds a commit entry to the journal. From that moment the transaction counts as done. Then the indexes are updated and the journal is deleted.
-4. `Recovery.run` is called when a program connects, starts a transaction or changes a table's structure. It looks for journals that nobody has locked. Without a commit entry it undoes the changes; with one it rebuilds the indexes, which may be half updated.
+3. `commit()` forces the tables to the disk and then adds a commit entry to the journal. That entry is always forced to the disk, with `journal=fast` too. From that moment the transaction counts as done. Then the indexes are updated and a last entry says that nothing is left to do. `rollback()` ends with the same last entry.
+4. `Recovery.run` is called when a program connects, starts a transaction or changes a table's structure. It looks for journals that nobody has locked, and only at the last transaction in each. Without a commit entry it undoes the changes; with one it rebuilds the indexes, which may be half updated.
 
 Clipper programs do not know the journal and may have changed the tables after the crash. So `Recovery` compares before it writes. It restores a record only if the record still holds what the transaction wrote. It cuts off added records only if nothing follows them, and otherwise marks them as deleted. What it leaves alone is reported as a warning.
 
